@@ -21,7 +21,8 @@ from datetime import datetime, timezone
 
 import aiohttp
 from PIL import Image, ImageDraw, ImageFont
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import (InlineKeyboardButton, InlineKeyboardMarkup,
+                      ReplyKeyboardRemove, Update)
 from telegram.ext import (
     ApplicationBuilder,
     CallbackQueryHandler,
@@ -39,9 +40,36 @@ DATA_DIR = os.environ.get("DATA_DIR", os.path.dirname(os.path.abspath(__file__))
 os.makedirs(DATA_DIR, exist_ok=True)
 DB = os.path.join(DATA_DIR, "crypto_bot.db")
 
-SCAN_INTERVAL = 300      # هر ۵ دقیقه واچ‌لیست‌ها اسکن می‌شن
-ALERT_COOLDOWN = 7200    # هر هشدار حداقل ۲ ساعت فاصله
+SCAN_INTERVAL = 300      # اسکن تحلیل واچ‌لیست (هر ۵ دقیقه)
+ALERT_COOLDOWN = 7200    # فاصله هشدار سیگنال تکنیکال
+
+# ── رادار لحظه‌ای کندل‌به‌کندل ──
+RT_INTERVAL = 20         # هر ۲۰ ثانیه کندل‌های ۱ دقیقه‌ای چک می‌شن
+RT_PUMP_PCT = 1.2        # جهش/ریزش یک کندل ۱ دقیقه‌ای (درصد)
+RT_VOL_MULT = 4.0        # حجم کندل ≥ ۴ برابر میانگین ۲۰ کندل
+RT_BREAK_PCT = 0.8       # شکست سقف/کف ۳۰ کندل اخیر (درصد)
+RT_COOLDOWN = 900        # هر هشدار لحظه‌ای برای هر نماد حداقل ۱۵ دقیقه فاصله
+RT_DEFAULT = ["BTC", "ETH", "SOL", "XRP", "BNB", "DOGE"]
+RT_BASES = [
+    ("https://api.mexc.com/api/v3/klines?symbol={s}USDT&interval=1m&limit=40", "mexc"),
+    ("https://api.kucoin.com/api/v1/market/candles?type=1min&symbol={s}-USDT", "kucoin"),
+    ("https://api.gateio.ws/api/v4/spot/candlesticks?currency_pair={s}_USDT&interval=1m&limit=40", "gate"),
+]
 API = "https://api.coingecko.com/api/v3"
+
+# ── اخبار و خلاصه روزانه ──
+NEWS_FEEDS = [
+    ("Cointelegraph", "https://cointelegraph.com/rss"),
+    ("Decrypt", "https://decrypt.co/feed"),
+    ("The Block", "https://www.theblock.co/rss.xml"),
+    ("CryptoSlate", "https://cryptoslate.com/feed/"),
+    ("CryptoPotato", "https://cryptopotato.com/feed/"),
+    ("NewsBTC", "https://www.newsbtc.com/feed/"),
+]
+NEWS_INTERVAL = 900        # هر ۱۵ دقیقه فیدها چک می‌شن (خبر فوری)
+NEWS_MAX_AGE = 48 * 3600   # فقط خبرهای ۴۸ ساعت اخیر
+DIGEST_HOUR_IR = 9         # ساعت ارسال خلاصه روزانه به وقت تهران
+IR_TZ_OFFSET = 3.5 * 3600  # تهران UTC+3:30
 
 FA_NAMES = {
     "بیتکوین": "BTC", "بیت کوین": "BTC", "اتریوم": "ETH", "سولانا": "SOL",
@@ -69,6 +97,15 @@ def init_db():
         PRIMARY KEY(user_id, symbol))""")
     c.execute("""CREATE TABLE IF NOT EXISTS alerts(
         user_id INTEGER, symbol TEXT, kind TEXT, ts INTEGER)""")
+    c.execute("""CREATE TABLE IF NOT EXISTS rt_users(
+        user_id INTEGER PRIMARY KEY, enabled INTEGER DEFAULT 1)""")
+    c.execute("""CREATE TABLE IF NOT EXISTS rt_alerts(
+        symbol TEXT, kind TEXT, candle_ts INTEGER, ts INTEGER,
+        PRIMARY KEY(symbol, kind, candle_ts))""")
+    c.execute("""CREATE TABLE IF NOT EXISTS news_seen(
+        link TEXT PRIMARY KEY, ts INTEGER)""")
+    c.execute("""CREATE TABLE IF NOT EXISTS digest_users(
+        user_id INTEGER PRIMARY KEY, enabled INTEGER DEFAULT 1)""")
     conn.commit()
     conn.close()
 
@@ -129,6 +166,7 @@ async def get_session():
     global _session
     if _session is None or _session.closed:
         _session = aiohttp.ClientSession(
+            trust_env=True,
             headers={"User-Agent": "GapCryptoBot/1.0", "Accept": "application/json"},
             timeout=aiohttp.ClientTimeout(total=25),
         )
@@ -313,6 +351,248 @@ async def analyze_symbol(symbol):
     }
 
 
+# ───────────────────────── اخبار ─────────────────────────
+import xml.etree.ElementTree as ET
+import urllib.parse
+
+_news_cache = {"ts": 0.0, "items": []}
+_tr_cache = {}
+
+
+async def translate_fa(text):
+    text = (text or "").strip()
+    if not text:
+        return ""
+    if text in _tr_cache:
+        return _tr_cache[text]
+    try:
+        s = await get_session()
+        url = ("https://translate.googleapis.com/translate_a/single"
+               "?client=gtx&sl=en&tl=fa&dt=t&q=" + urllib.parse.quote(text[:900]))
+        async with s.get(url) as r:
+            if r.status != 200:
+                return text
+            data = await r.json(content_type=None)
+        out = "".join(seg[0] for seg in data[0] if seg and seg[0])
+        out = (out or text).strip()
+        if len(_tr_cache) > 800:
+            _tr_cache.clear()
+        _tr_cache[text] = out
+        return out
+    except Exception:
+        return text
+
+
+def _parse_feed(xml_bytes, source):
+    items = []
+    try:
+        root = ET.fromstring(xml_bytes)
+    except Exception:
+        return items
+    for it in root.iter("item"):
+        title = (it.findtext("title") or "").strip()
+        link = (it.findtext("link") or "").strip()
+        pub = (it.findtext("pubDate") or "").strip()
+        if not title or not link:
+            continue
+        ts = 0
+        try:
+            from email.utils import parsedate_to_datetime
+            ts = int(parsedate_to_datetime(pub).timestamp())
+        except Exception:
+            ts = int(time.time())
+        items.append({"title": title, "link": link, "ts": ts,
+                      "source": source})
+    return items
+
+
+async def fetch_news(force=False, limit=12):
+    if not force and _news_cache["items"] and \
+            time.time() - _news_cache["ts"] < 300:
+        return _news_cache["items"]
+    s = await get_session()
+    all_items = []
+    for source, url in NEWS_FEEDS:
+        try:
+            async with s.get(url, headers={"User-Agent": "Mozilla/5.0"}) as r:
+                if r.status != 200:
+                    continue
+                raw = await r.read()
+            all_items.extend(_parse_feed(raw, source))
+        except Exception as e:
+            print("news feed error", source, e)
+    now = int(time.time())
+    seen, uniq = set(), []
+    for it in sorted(all_items, key=lambda x: -x["ts"]):
+        if it["ts"] and now - it["ts"] > NEWS_MAX_AGE:
+            continue
+        key = it["title"].lower()[:80]
+        if key in seen:
+            continue
+        seen.add(key)
+        uniq.append(it)
+    _news_cache.update(ts=time.time(), items=uniq[:40])
+    return _news_cache["items"]
+
+
+BREAK_WORDS = ("etf", "sec ", "hack", "exploit", "lawsuit", "ban", "fed ",
+               "rate cut", "rate hike", "bankrupt", "listing", "delist",
+               "halts", "approval", "approve", "record high", "all-time high",
+               "crash", "plunge", "surge", "partnership", "acquisition")
+
+
+def is_breaking(title):
+    t = " " + (title or "").lower() + " "
+    return any(w in t for w in BREAK_WORDS)
+
+
+async def news_text(limit=10):
+    items = await fetch_news(force=True)
+    if not items:
+        return None
+    lines = ["╭── 📰 <b>آخرین اخبار کریپتو</b> ──╮"]
+    for i, it in enumerate(items[:limit], 1):
+        fa = await translate_fa(it["title"])
+        t = time.strftime("%H:%M", time.gmtime(it["ts"] + IR_TZ_OFFSET))
+        flag = "🚨 " if is_breaking(it["title"]) else ""
+        lines.append(
+            f"│ {i}. {flag}<a href=\"{html.escape(it['link'])}\">"
+            f"{html.escape(fa[:150])}</a>\n"
+            f"│    <i>{html.escape(it['source'])} • {t} تهران</i>")
+    lines.append("╰──────────────────────────╯")
+    lines.append("\n⏱ هر ۱۵ دقیقه فیدها چک می‌شن و خبر فوری همین‌جا اعلام می‌شه.")
+    return "\n".join(lines)
+
+
+async def news_loop(app):
+    """هر ۱۵ دقیقه خبرهای جدید را برای کاربران رادار می‌فرستد."""
+    await asyncio.sleep(30)
+    while True:
+        try:
+            items = await fetch_news(force=True)
+            conn = db()
+            c = conn.cursor()
+            c.execute("SELECT link FROM news_seen")
+            known = {r[0] for r in c.fetchall()}
+            conn.close()
+            fresh = [it for it in items if it["link"] not in known]
+            # اولین اجرا: همه را seen کن تا اسپم نشود
+            if not known:
+                conn = db()
+                conn.executemany(
+                    "INSERT OR IGNORE INTO news_seen(link, ts) VALUES(?,?)",
+                    [(it["link"], it["ts"]) for it in items])
+                conn.commit()
+                conn.close()
+                fresh = []
+            else:
+                fresh = [it for it in fresh if is_breaking(it["title"])]
+                if fresh:
+                    conn = db()
+                    conn.executemany(
+                        "INSERT OR IGNORE INTO news_seen(link, ts) VALUES(?,?)",
+                        [(it["link"], it["ts"]) for it in fresh])
+                    conn.commit()
+                    conn.close()
+                    for uid in rt_users():
+                        for it in fresh[:5]:
+                            fa = await translate_fa(it["title"])
+                            await app.bot.send_message(
+                                uid,
+                                f"🚨 <b>خبر فوری</b>\n"
+                                f"<a href=\"{html.escape(it['link'])}\">"
+                                f"{html.escape(fa[:200])}</a>\n"
+                                f"<i>{html.escape(it['source'])}</i>",
+                                parse_mode="HTML", disable_web_page_preview=True)
+                            await asyncio.sleep(0.4)
+        except Exception as e:
+            print("news loop error:", e)
+        await asyncio.sleep(NEWS_INTERVAL)
+
+
+# ───────────────────────── خلاصه روزانه ─────────────────────────
+async def build_digest():
+    fng = await api_get("/fng/?limit=1", base="https://api.alternative.me")
+    glob = await api_get("/global")
+    markets = await get_markets(force=True)
+    lines = ["╭── 🗓 <b>خلاصه روزانه بازار</b> ──╮"]
+
+    if glob and glob.get("data"):
+        g = glob["data"]
+        mc = (g.get("total_market_cap") or {}).get("usd") or 0
+        vol = (g.get("total_volume") or {}).get("usd") or 0
+        btc_d = (g.get("market_cap_percentage") or {}).get("btc") or 0
+        eth_d = (g.get("market_cap_percentage") or {}).get("eth") or 0
+        chg = g.get("market_cap_change_percentage_24h_usd") or 0
+        lines.append(f"│ 🌍 مارکت‌کپ: <b>${mc/1e12:.2f}T</b> ({chg:+.2f}%)")
+        lines.append(f"│ 💦 حجم ۲۴ساعته: <b>${vol/1e9:.1f}B</b>")
+        lines.append(f"│ 🟠 دامیننس BTC: <b>{btc_d:.1f}%</b> | ETH: <b>{eth_d:.1f}%</b>")
+    if fng and fng.get("data"):
+        d0 = fng["data"][0]
+        lines.append(f"│ 😨 ترس و طمع: <b>{d0.get('value')}</b> "
+                     f"({html.escape(d0.get('value_classification',''))})")
+    lines.append("╰──────────────────────────╯")
+
+    if markets:
+        key = ["BTC", "ETH", "SOL", "BNB", "XRP", "DOGE"]
+        by_sym = {(c0.get("symbol") or "").upper(): c0 for c0 in markets}
+        lines.append("\n💎 <b>قیمت‌های کلیدی</b>")
+        for k in key:
+            c0 = by_sym.get(k)
+            if not c0:
+                continue
+            lines.append(f"├ <b>{k}</b> <code>${fmt_price(c0.get('current_price'))}</code> "
+                         f"({(c0.get('price_change_percentage_24h') or 0):+.2f}%)")
+        gain = sorted(markets, key=lambda x: -(x.get("price_change_percentage_24h") or 0))[:5]
+        lose = sorted(markets, key=lambda x: (x.get("price_change_percentage_24h") or 0))[:5]
+        lines.append("\n🚀 <b>بیشترین رشد ۲۴ساعته</b>")
+        for c0 in gain:
+            lines.append(f"├ <b>{(c0.get('symbol') or '').upper()}</b> "
+                         f"{(c0.get('price_change_percentage_24h') or 0):+.2f}% — "
+                         f"<code>${fmt_price(c0.get('current_price'))}</code>")
+        lines.append("\n🔻 <b>بیشترین ریزش ۲۴ساعته</b>")
+        for c0 in lose:
+            lines.append(f"├ <b>{(c0.get('symbol') or '').upper()}</b> "
+                         f"{(c0.get('price_change_percentage_24h') or 0):+.2f}% — "
+                         f"<code>${fmt_price(c0.get('current_price'))}</code>")
+
+    items = await fetch_news(force=True)
+    if items:
+        lines.append("\n📰 <b>مهم‌ترین اخبار</b>")
+        for it in items[:6]:
+            fa = await translate_fa(it["title"])
+            lines.append(f"├ <a href=\"{html.escape(it['link'])}\">"
+                         f"{html.escape(fa[:120])}</a>")
+    return "\n".join(lines)
+
+
+async def digest_loop(app):
+    await asyncio.sleep(45)
+    last_day = None
+    while True:
+        try:
+            now = time.time() + IR_TZ_OFFSET
+            tm = time.gmtime(now)
+            day = (tm.tm_year, tm.tm_yday)
+            if tm.tm_hour == DIGEST_HOUR_IR and day != last_day:
+                last_day = day
+                text = await build_digest()
+                conn = db()
+                c = conn.cursor()
+                c.execute("SELECT user_id FROM digest_users WHERE enabled=1")
+                users = [r[0] for r in c.fetchall()]
+                conn.close()
+                for uid in users:
+                    try:
+                        await app.bot.send_message(uid, text, parse_mode="HTML",
+                                                   disable_web_page_preview=True)
+                    except Exception as e:
+                        print("digest send error", uid, e)
+        except Exception as e:
+            print("digest loop error:", e)
+        await asyncio.sleep(120)
+
+
 # ───────────────────────── بنر گرافیکی ─────────────────────────
 def _font(size, bold=False):
     names = [
@@ -422,7 +702,10 @@ def main_menu():
          InlineKeyboardButton("🚀 پامپ و داغ‌ها", callback_data="btn_pumps")],
         [InlineKeyboardButton("⭐ واچ‌لیست من", callback_data="btn_watchlist"),
          InlineKeyboardButton("📰 اخبار و سنتیمنت", callback_data="btn_news")],
-        [InlineKeyboardButton("⚙️ وضعیت ربات", callback_data="btn_status")],
+        [InlineKeyboardButton("📰 اخبار لحظه‌ای", callback_data="btn_news"),
+         InlineKeyboardButton("🗓 خلاصه روزانه", callback_data="btn_digest")],
+        [InlineKeyboardButton("⚡ رادار لحظه‌ای", callback_data="btn_rt"),
+         InlineKeyboardButton("⚙️ وضعیت ربات", callback_data="btn_status")],
     ])
 
 
@@ -431,9 +714,16 @@ def back_btn():
         [[InlineKeyboardButton("🔙 بازگشت به منو", callback_data="btn_back")]])
 
 
+def rt_btn(on):
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔕 خاموش کردن" if on else "✅ روشن کردن",
+                              callback_data="btn_rt_toggle")],
+        [InlineKeyboardButton("🔙 بازگشت به منو", callback_data="btn_back")],
+    ])
+
+
 # ───────────────────────── هندلرها ─────────────────────────
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    text = (
+START_TEXT = (
         "╭───────────────────────╮\n"
         "   💎 <b>رادار کریپتو گپ</b> 💎\n"
         "╰───────────────────────╯\n\n"
@@ -447,25 +737,35 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "└ ⭐ واچ‌لیست + هشدار خودکار پس‌زمینه\n\n"
         "دستورها: <code>/add BTC</code> ، <code>/remove BTC</code> ، <code>/list</code>\n"
         "یا فقط نماد رو بفرست (مثل <code>ETH</code> یا «بیت کوین»)."
-    )
+)
+
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.message:
-        await update.message.reply_text(text, reply_markup=main_menu(), parse_mode="HTML")
+        # کیبورد قدیمی (ReplyKeyboard) نسخه‌های قبلی رو پاک می‌کنیم
+        tmp = await update.message.reply_text(
+            "🧹 کیبورد قدیمی حذف شد...", reply_markup=ReplyKeyboardRemove())
+        try:
+            await tmp.delete()
+        except Exception:
+            pass
+        await update.message.reply_text(
+            START_TEXT, reply_markup=main_menu(), parse_mode="HTML")
     else:
         await update.callback_query.message.edit_text(
-            text, reply_markup=main_menu(), parse_mode="HTML")
+            START_TEXT, reply_markup=main_menu(), parse_mode="HTML")
 
 
-async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    q = update.callback_query
-    await q.answer()
-    data = q.data
+async def action(data, msg, uid, context, edit=True):
+    """اجرای یک اکشن منو؛ هم برای دکمه شیشه‌ای هم برای دکمه/دستور متنی."""
+    send = msg.edit_text if edit else msg.reply_text
 
     if data == "btn_back":
-        return await start(update, context)
+        return await send(START_TEXT, reply_markup=main_menu(), parse_mode="HTML")
 
     if data == "btn_analyze":
         context.user_data["waiting"] = True
-        await q.message.edit_text(
+        await send(
             "╭── 📊 <b>تحلیل زنده</b> ──╮\n"
             "│ نماد رو بفرست:\n"
             "│ مثلاً <code>BTC</code> یا <code>SOL</code>\n"
@@ -474,10 +774,10 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if data == "btn_pumps":
-        await q.message.edit_text("⏳ دارم بازار رو اسکن می‌کنم...")
+        await send("⏳ دارم بازار رو اسکن می‌کنم...")
         markets = await get_markets(force=True)
         if not markets:
-            return await q.message.edit_text(
+            return await send(
                 "❌ دریافت دیتای بازار ناموفق بود. کمی بعد دوباره امتحان کن.",
                 reply_markup=back_btn())
 
@@ -509,11 +809,11 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"├ 💰 قیمت: <code>${fmt_price(c.get('current_price'))}</code>\n"
                 f"└ 💦 حجم/مارکت‌کپ: <b>{ratio * 100:.1f}%</b>")
         lines.append("\n⚠️ <i>ارزهای پرنوسان نیاز به مدیریت سرمایه دقیق دارن.</i>")
-        await q.message.edit_text("\n".join(lines), parse_mode="HTML", reply_markup=back_btn())
+        await send("\n".join(lines), parse_mode="HTML", reply_markup=back_btn())
         return
 
     if data == "btn_watchlist":
-        uid = q.from_user.id
+        uid = uid
         conn = db()
         c = conn.cursor()
         c.execute("SELECT symbol FROM watchlist WHERE user_id=?", (uid,))
@@ -521,15 +821,27 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         conn.close()
         items = "\n".join(f"├ ⭐ <code>{r[0]}</code>" for r in rows) if rows \
             else "│ هنوز چیزی اضافه نکردی!"
-        await q.message.edit_text(
+        await send(
             f"╭── ⭐ <b>واچ‌لیست تو</b> ──╮\n{items}\n╰──────────────────╯\n\n"
             "افزودن: <code>/add SOL</code>\nحذف: <code>/remove SOL</code>\n"
             "هشدارها هر ۵ دقیقه خودکار چک می‌شن.",
             parse_mode="HTML", reply_markup=back_btn())
         return
 
+    if data == "btn_digest":
+        await send("⏳ در حال ساخت خلاصه روزانه...")
+        txt = await build_digest()
+        await send(txt, parse_mode="HTML", reply_markup=back_btn(),
+                   disable_web_page_preview=True)
+        return
+
     if data == "btn_news":
-        await q.message.edit_text("⏳ در حال گرفتن خبرها...")
+        await send("⏳ در حال گرفتن خبرها...")
+        nt = await news_text(limit=10)
+        if nt:
+            await send(nt, parse_mode="HTML", reply_markup=back_btn(),
+                       disable_web_page_preview=True)
+            return
         fng = await api_get("/fng/?limit=1", base="https://api.alternative.me")
         glob = await api_get("/global")
         trend = await api_get("/search/trending")
@@ -561,7 +873,39 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     f"├ {i}. <b>{(it.get('symbol') or '').upper()}</b> — "
                     f"{html.escape(it.get('name', ''))}")
 
-        await q.message.edit_text("\n".join(lines), parse_mode="HTML", reply_markup=back_btn())
+        await send("\n".join(lines), parse_mode="HTML", reply_markup=back_btn())
+        return
+
+    if data == "btn_rt_toggle":
+        conn = db()
+        c = conn.cursor()
+        c.execute("SELECT enabled FROM rt_users WHERE user_id=?", (uid,))
+        row = c.fetchone()
+        newv = 0 if (row and row[0]) else 1
+        c.execute("INSERT INTO rt_users(user_id, enabled) VALUES(?,?) "
+                  "ON CONFLICT(user_id) DO UPDATE SET enabled=excluded.enabled",
+                  (uid, newv))
+        conn.commit()
+        conn.close()
+        return await action("btn_rt", msg, uid, context, edit=edit)
+
+    if data == "btn_rt":
+        conn = db()
+        c = conn.cursor()
+        c.execute("SELECT enabled FROM rt_users WHERE user_id=?", (uid,))
+        row = c.fetchone()
+        conn.close()
+        on = bool(row[0]) if row else False
+        syms = " ، ".join(rt_symbols())
+        await send(
+            "╭── ⚡ <b>رادار لحظه‌ای</b> ──╮\n"
+            f"│ وضعیت تو: <b>{'روشن ✅' if on else 'خاموش 🔕'}</b>\n"
+            f"│ ⏱ هر {RT_INTERVAL} ثانیه، کندل ۱ دقیقه‌ای\n"
+            f"│ 🎯 نمادها: <code>{syms}</code>\n"
+            "╰──────────────────────╯\n\n"
+            "روشن/خاموش: <code>/rt on</code> یا <code>/rt off</code>\n"
+            "افزودن نماد: <code>/add SOL</code> (به رادار هم اضافه می‌شود)",
+            parse_mode="HTML", reply_markup=rt_btn(on))
         return
 
     if data == "btn_status":
@@ -572,15 +916,22 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         c.execute("SELECT COUNT(*) FROM watchlist")
         n_wl = c.fetchone()[0]
         conn.close()
-        await q.message.edit_text(
+        await send(
             "╭── ⚙️ <b>وضعیت ربات</b> ──╮\n"
             f"│ 💾 کل تحلیل‌های ذخیره‌شده: <b>{n_hist}</b>\n"
             f"│ ⭐ کل واچ‌لیست‌ها: <b>{n_wl}</b>\n"
-            f"│ ⏱ فاصله اسکن: <b>{SCAN_INTERVAL // 60} دقیقه</b>\n"
+            f"│ ⏱ اسکن تحلیل: <b>{SCAN_INTERVAL // 60} دقیقه</b>\n"
+            f"│ ⚡ رادار لحظه‌ای: <b>هر {RT_INTERVAL} ثانیه</b>\n"
             "│ 🟢 وضعیت: فعال\n"
             "╰──────────────────────╯",
             parse_mode="HTML", reply_markup=back_btn())
         return
+
+
+async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    return await action(q.data, q.message, q.from_user.id, context, edit=True)
 
 
 async def add_watchlist(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -631,8 +982,35 @@ async def list_watchlist(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parse_mode="HTML")
 
 
+# دکمه‌های کیبورد نسخه قدیمی (Radar) → اکشن معادل در این نسخه
+OLD_BUTTONS = {
+    "📊 برترین‌ها": "btn_pumps",
+    "🌍 وضعیت بازار": "btn_news",
+    "📰 خبرها": "btn_news",
+    "🗓 خلاصه روزانه": "btn_digest",
+    "⚙️ وضعیت رصد": "btn_status",
+    "🔕 قطع هشدارها": "btn_status",
+    "✅ فعال‌سازی هشدارها": "btn_status",
+}
+OLD_COMMANDS = {
+    "top": "btn_pumps", "market": "btn_news", "news": "btn_news",
+    "digest": "btn_digest", "status": "btn_status", "stop": "btn_status",
+    "min": "btn_status",
+}
+
+
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     raw = update.message.text.strip()
+    norm = raw.replace("\u200c", "").replace("  ", " ")
+    for k, v in OLD_BUTTONS.items():
+        if norm == k.replace("\u200c", ""):
+            return await action(v, update.message, update.effective_user.id,
+                                context, edit=False)
+    if raw in OLD_BUTTONS:
+        return await action(OLD_BUTTONS[raw], update.message,
+                            update.effective_user.id, context, edit=False)
+    if raw.startswith("📈 تحلیل"):
+        raw = raw.replace("📈 تحلیل", "").strip()
     if raw in FA_NAMES:
         raw = FA_NAMES[raw]
     if not re.fullmatch(r"[A-Za-z0-9]{2,12}(/USDT)?", raw):
@@ -661,6 +1039,154 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception as e:
         print("banner error:", e)
     await update.message.reply_text("ادامه؟", reply_markup=main_menu())
+
+
+# ───────────────────────── رادار لحظه‌ای ─────────────────────────
+async def rt_klines(sym):
+    """کندل‌های ۱ دقیقه‌ای؛ خروجی: لیست (ts, open, high, low, close, vol) قدیمی→جدید."""
+    s = await get_session()
+    for url, src in RT_BASES:
+        try:
+            async with s.get(url.format(s=sym), timeout=aiohttp.ClientTimeout(total=10)) as r:
+                if r.status != 200:
+                    continue
+                j = await r.json(content_type=None)
+        except Exception:
+            continue
+        rows = []
+        try:
+            if src == "mexc":
+                rows = [(int(k[0]) // 1000, float(k[1]), float(k[2]), float(k[3]),
+                         float(k[4]), float(k[5])) for k in j]
+            elif src == "kucoin":
+                rows = [(int(k[0]), float(k[1]), float(k[3]), float(k[4]),
+                         float(k[2]), float(k[5])) for k in j][::-1]
+            else:
+                rows = [(int(k[0]), float(k[5]), float(k[3]), float(k[4]),
+                         float(k[2]), float(k[6])) for k in j][::-1]
+        except Exception:
+            continue
+        if len(rows) >= 25:
+            return rows
+    return []
+
+
+def rt_detect(sym, rows):
+    """روی آخرین کندل بسته‌شده تحلیل می‌کنه و لیست رویدادها را برمی‌گردونه."""
+    if len(rows) < 25:
+        return []
+    cur = rows[-2]                     # آخرین کندل بسته‌شده
+    ts, o, h, l, cl, v = cur
+    prev_close = rows[-3][4]
+    chg = (cl - prev_close) / prev_close * 100 if prev_close else 0.0
+    avg_v = sum(r[5] for r in rows[-22:-2]) / 20 or 1e-9
+    vmult = v / avg_v
+    hi30 = max(r[2] for r in rows[-32:-2])
+    lo30 = min(r[3] for r in rows[-32:-2])
+    ev = []
+    if abs(chg) >= RT_PUMP_PCT:
+        ev.append(("pump" if chg > 0 else "dump", chg, vmult, cl, ts))
+    if vmult >= RT_VOL_MULT:
+        ev.append(("vol", chg, vmult, cl, ts))
+    if cl >= hi30 * (1 + RT_BREAK_PCT / 100):
+        ev.append(("break_up", chg, vmult, cl, ts))
+    if cl <= lo30 * (1 - RT_BREAK_PCT / 100):
+        ev.append(("break_down", chg, vmult, cl, ts))
+    return ev
+
+
+def rt_seen(sym, kind, candle_ts):
+    conn = db()
+    c = conn.cursor()
+    c.execute("SELECT 1 FROM rt_alerts WHERE symbol=? AND kind=? AND candle_ts=?",
+              (sym, kind, candle_ts))
+    ok = c.fetchone() is None
+    conn.close()
+    return ok
+
+
+def rt_mark(sym, kind, candle_ts):
+    conn = db()
+    conn.execute("INSERT OR IGNORE INTO rt_alerts VALUES(?,?,?,?)",
+                 (sym, kind, candle_ts, int(time.time())))
+    conn.commit()
+    conn.close()
+
+
+def rt_users():
+    conn = db()
+    c = conn.cursor()
+    c.execute("SELECT user_id FROM rt_users WHERE enabled=1")
+    rows = [r[0] for r in c.fetchall()]
+    conn.close()
+    return rows
+
+
+def rt_symbols():
+    syms = list(RT_DEFAULT)
+    conn = db()
+    c = conn.cursor()
+    c.execute("SELECT DISTINCT symbol FROM watchlist")
+    for (x,) in c.fetchall():
+        if x and x not in syms:
+            syms.append(x)
+    conn.close()
+    return syms[:25]
+
+
+RT_TITLES = {
+    "pump": ("🚀", "جهش لحظه‌ای"),
+    "dump": ("🔻", "ریزش لحظه‌ای"),
+    "vol": ("💦", "انفجار حجم"),
+    "break_up": ("⛰", "شکست سقف"),
+    "break_down": ("🕳", "شکست کف"),
+}
+
+
+async def rt_alert_text(sym, kind, chg, vmult, price):
+    icon, title = RT_TITLES[kind]
+    return (
+        f"{icon} <b>{title}: {sym}/USDT</b>\n"
+        f"├ 💰 قیمت: <code>${fmt_price(price)}</code>\n"
+        f"├ 📊 تغییر کندل ۱ دقیقه: <b>{chg:+.2f}%</b>\n"
+        f"├ 💦 حجم: <b>{vmult:.1f}×</b> میانگین ۲۰ کندل\n"
+        f"└ 🕒 {datetime.now().strftime('%H:%M:%S')} — کندل ۱ دقیقه‌ای"
+    )
+
+
+async def rt_scan(app):
+    users = rt_users()
+    if not users:
+        return
+    for sym in rt_symbols():
+        try:
+            rows = await rt_klines(sym)
+            if not rows:
+                continue
+            for kind, chg, vmult, price, cts in rt_detect(sym, rows):
+                if not rt_seen(sym, kind, cts):
+                    continue
+                rt_mark(sym, kind, cts)
+                txt = await rt_alert_text(sym, kind, chg, vmult, price)
+                for uid in users:
+                    try:
+                        await app.bot.send_message(uid, txt, parse_mode="HTML")
+                    except Exception as e:
+                        print("rt send error", uid, e)
+                await asyncio.sleep(0.4)
+            await asyncio.sleep(0.3)
+        except Exception as e:
+            print("rt scan error", sym, e)
+
+
+async def rt_loop(app):
+    await asyncio.sleep(10)
+    while True:
+        try:
+            await rt_scan(app)
+        except Exception as e:
+            print("rt loop error:", e)
+        await asyncio.sleep(RT_INTERVAL)
 
 
 # ───────────────────────── اسکنر پس‌زمینه ─────────────────────────
@@ -726,6 +1252,132 @@ async def scanner_loop(app):
 
 async def post_init(app):
     asyncio.create_task(scanner_loop(app))
+    asyncio.create_task(rt_loop(app))
+    asyncio.create_task(news_loop(app))
+    asyncio.create_task(digest_loop(app))
+
+
+async def rt_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    arg = (context.args[0].lower() if context.args else "on")
+    if arg in ("off", "خاموش"):
+        val = 0
+    elif arg in ("on", "روشن"):
+        val = 1
+    else:
+        val = 1
+    conn = db()
+    conn.execute("INSERT INTO rt_users(user_id, enabled) VALUES(?,?) "
+                 "ON CONFLICT(user_id) DO UPDATE SET enabled=excluded.enabled",
+                 (uid, val))
+    conn.commit()
+    conn.close()
+    if val:
+        await update.message.reply_text(
+            "⚡ <b>رادار لحظه‌ای روشن شد.</b>\n"
+            f"هر {RT_INTERVAL} ثانیه کندل‌های ۱ دقیقه‌ای چک می‌شن و هر جهش، ریزش، "
+            "انفجار حجم یا شکست سقف/کف رو در لحظه خبر می‌دم.\n"
+            "نمادهای تحت پوشش: " + " ، ".join(f"<code>{x}</code>" for x in rt_symbols()),
+            parse_mode="HTML")
+    else:
+        await update.message.reply_text("🔕 رادار لحظه‌ای خاموش شد. با /rt on روشنش کن.")
+
+
+async def calc_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """محاسبه حجم پوزیشن: /calc ورود حدضرر سرمایه درصد_ریسک"""
+    try:
+        entry = float(context.args[0].replace(",", ""))
+        sl = float(context.args[1].replace(",", ""))
+        cap = float(context.args[2].replace(",", ""))
+        risk_pct = float(context.args[3].replace(",", "")) if len(context.args) > 3 else 1.0
+    except Exception:
+        await update.message.reply_text(
+            "فرمت درست:\n<code>/calc ورود حدضرر سرمایه درصد_ریسک</code>\n"
+            "مثال: <code>/calc 60000 58000 1000 2</code>\n"
+            "یعنی ورود ۶۰٬۰۰۰، حدضرر ۵۸٬۰۰۰، سرمایه ۱۰۰۰ دلار، ریسک ۲٪",
+            parse_mode="HTML")
+        return
+    if entry <= 0 or sl <= 0 or cap <= 0 or entry == sl:
+        await update.message.reply_text("اعداد را درست وارد کن (ورود و حدضرر نباید برابر باشند).")
+        return
+    risk_amt = cap * risk_pct / 100.0
+    per_unit = abs(entry - sl)
+    qty = risk_amt / per_unit
+    notional = qty * entry
+    lev = notional / cap
+    long = entry > sl
+    tp1 = entry + (entry - sl) * 1.5 if long else entry - (sl - entry) * 1.5
+    tp2 = entry + (entry - sl) * 2.0 if long else entry - (sl - entry) * 2.0
+    await update.message.reply_text(
+        "╭── 🧮 <b>ماشین‌حساب ریسک</b> ──╮\n"
+        f"│ جهت: <b>{'خرید (LONG) 🟢' if long else 'فروش (SHORT) 🔴'}</b>\n"
+        f"│ ورود: <code>${fmt_price(entry)}</code>\n"
+        f"│ حدضرر: <code>${fmt_price(sl)}</code> ({abs(entry-sl)/entry*100:.2f}%)\n"
+        f"│ ریسک: <b>${risk_amt:,.2f}</b> ({risk_pct:.2f}% از سرمایه)\n"
+        "╰──────────────────────────╯\n"
+        f"📦 حجم پوزیشن: <b>{qty:,.6f}</b> واحد\n"
+        f"💵 ارزش پوزیشن: <b>${notional:,.2f}</b>\n"
+        f"⚙️ اهرم لازم: <b>{lev:.2f}x</b>\n"
+        f"🎯 هدف ۱ (۱.۵R): <code>${fmt_price(tp1)}</code> → سود ${risk_amt*1.5:,.2f}\n"
+        f"🎯 هدف ۲ (۲R): <code>${fmt_price(tp2)}</code> → سود ${risk_amt*2:,.2f}\n\n"
+        "<i>قبل از ورود، تحلیل نماد را هم بگیر تا سیگنال با جهت معامله هم‌جهت باشد.</i>",
+        parse_mode="HTML")
+
+
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "╭── 📖 <b>راهنمای ربات</b> ──╮\n"
+        "│ <code>/start</code> منوی اصلی\n"
+        "│ <code>/add SOL</code> افزودن به واچ‌لیست و رادار\n"
+        "│ <code>/remove SOL</code> حذف از واچ‌لیست\n"
+        "│ <code>/list</code> واچ‌لیست من\n"
+        "│ <code>/rt on | off</code> رادار لحظه‌ای کندل ۱ دقیقه‌ای\n"
+        "│ <code>/news</code> آخرین اخبار (ترجمه فارسی)\n"
+        "│ <code>/digest</code> خلاصه روزانه بازار\n"
+        "│ <code>/digest on | off</code> ارسال خودکار ۹ صبح تهران\n"
+        "│ <code>/calc ورود حدضرر سرمایه ریسک٪</code> حجم پوزیشن\n"
+        "│ <code>/status</code> وضعیت ربات\n"
+        "╰──────────────────────╯\n\n"
+        "کافیست نماد را بفرستی (مثل <code>BTC</code>) تا تحلیل کامل بگیری.",
+        parse_mode="HTML")
+
+
+async def news_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("⏳ در حال گرفتن خبرها...")
+    nt = await news_text(limit=10)
+    await update.message.reply_text(
+        nt or "فعلاً خبری پیدا نشد، کمی بعد دوباره امتحان کن.",
+        parse_mode="HTML", disable_web_page_preview=True)
+
+
+async def digest_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    arg = (context.args[0].lower() if context.args else "")
+    if arg in ("on", "روشن", "off", "خاموش"):
+        val = 0 if arg in ("off", "خاموش") else 1
+        conn = db()
+        conn.execute("INSERT INTO digest_users(user_id, enabled) VALUES(?,?) "
+                     "ON CONFLICT(user_id) DO UPDATE SET enabled=excluded.enabled",
+                     (uid, val))
+        conn.commit()
+        conn.close()
+        await update.message.reply_text(
+            f"🗓 خلاصه روزانه {'روشن ✅' if val else 'خاموش 🔕'} شد. "
+            f"ساعت {DIGEST_HOUR_IR}:00 به وقت تهران ارسال می‌شه."
+            if val else "🗓 خلاصه روزانه خاموش شد.")
+        return
+    txt = await build_digest()
+    await update.message.reply_text(txt, parse_mode="HTML",
+                                    disable_web_page_preview=True)
+
+
+async def old_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    cmd = update.message.text.lstrip("/").split()[0].split("@")[0].lower()
+    data = OLD_COMMANDS.get(cmd)
+    if not data:
+        return
+    return await action(data, update.message, update.effective_user.id,
+                        context, edit=False)
 
 
 # ───────────────────────── اجرا ─────────────────────────
@@ -739,6 +1391,12 @@ def main():
     app.add_handler(CommandHandler("add", add_watchlist))
     app.add_handler(CommandHandler("remove", remove_watchlist))
     app.add_handler(CommandHandler("list", list_watchlist))
+    app.add_handler(CommandHandler("rt", rt_command))
+    app.add_handler(CommandHandler("news", news_command))
+    app.add_handler(CommandHandler(["help", "commands"], help_command))
+    app.add_handler(CommandHandler("calc", calc_command))
+    app.add_handler(CommandHandler("digest", digest_command))
+    app.add_handler(CommandHandler(list(OLD_COMMANDS), old_command))
     app.add_handler(CallbackQueryHandler(button_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     print("Bot is running...")
