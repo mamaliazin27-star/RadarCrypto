@@ -1899,10 +1899,9 @@ async def action(data, msg, uid, context, edit=True):
         n_wl = c.fetchone()[0]
         c.execute("SELECT COUNT(*), MAX(ts) FROM ch_signals")
         n_ch, ch_ts = c.fetchone()
-        c.execute("SELECT COUNT(*) FROM predictions WHERE closed=0")
+        c.execute("SELECT COUNT(*) FROM predictions WHERE status='OPEN'")
         n_open = c.fetchone()[0]
         conn.close()
-        uid = update.effective_user.id
         ch_when = (datetime.fromtimestamp(ch_ts + IR_TZ_OFFSET * 3600,
                                           timezone.utc).strftime("%H:%M")
                    if ch_ts else "—")
