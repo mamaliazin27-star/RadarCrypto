@@ -106,6 +106,19 @@ def init_db():
         link TEXT PRIMARY KEY, ts INTEGER)""")
     c.execute("""CREATE TABLE IF NOT EXISTS digest_users(
         user_id INTEGER PRIMARY KEY, enabled INTEGER DEFAULT 1)""")
+    c.execute("""CREATE TABLE IF NOT EXISTS predictions(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        symbol TEXT, kind TEXT, signal TEXT, entry REAL,
+        tp1 REAL, tp2 REAL, sl REAL, ts INTEGER,
+        status TEXT DEFAULT 'OPEN', result TEXT DEFAULT '',
+        exit_price REAL, closed_ts INTEGER, max_up REAL DEFAULT 0,
+        max_down REAL DEFAULT 0)""")
+    c.execute("""CREATE TABLE IF NOT EXISTS regime_snap(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, dom REAL, fng INTEGER)""")
+    c.execute("""CREATE TABLE IF NOT EXISTS eval_stats(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER,
+        total INTEGER, correct INTEGER, tp1_hit INTEGER, tp2_hit INTEGER,
+        sl_hit INTEGER, open_n INTEGER, accuracy REAL, tp_rate REAL)""")
     conn.commit()
     conn.close()
 
@@ -173,14 +186,23 @@ async def get_session():
     return _session
 
 
+_api_last = {"ts": 0.0}
+API_MIN_GAP = 0.35          # فاصله حداقلی بین دو درخواست (ضد 429)
+_ohlc_cache = {}            # (coin_id, days) -> (ts, data)
+
+
 async def api_get(url, params=None, base=API):
     last_err = None
-    for attempt in range(3):
+    for attempt in range(4):
         try:
+            gap = time.time() - _api_last["ts"]
+            if gap < API_MIN_GAP:
+                await asyncio.sleep(API_MIN_GAP - gap)
+            _api_last["ts"] = time.time()
             s = await get_session()
             async with s.get(base + url, params=params) as r:
                 if r.status == 429:
-                    await asyncio.sleep(6 * (attempt + 1))
+                    await asyncio.sleep(8 * (attempt + 1))
                     continue
                 r.raise_for_status()
                 return await r.json()
@@ -189,6 +211,23 @@ async def api_get(url, params=None, base=API):
             await asyncio.sleep(2 * (attempt + 1))
     print("API error:", url, last_err)
     return None
+
+
+async def get_ohlc(coin_id, days, ttl=90):
+    """OHLC با کش کوتاه‌مدت؛ جلوی درخواست تکراری و خطای 429 را می‌گیرد."""
+    key = (coin_id, str(days))
+    hit = _ohlc_cache.get(key)
+    if hit and time.time() - hit[0] < ttl and hit[1]:
+        return hit[1]
+    data = await api_get(f"/coins/{coin_id}/ohlc",
+                         {"vs_currency": "usd", "days": str(days)}) or []
+    if not data:
+        await asyncio.sleep(2.0)
+        data = await api_get(f"/coins/{coin_id}/ohlc",
+                             {"vs_currency": "usd", "days": str(days)}) or []
+    if data:
+        _ohlc_cache[key] = (time.time(), data)
+    return data
 
 
 _markets_cache = {"ts": 0.0, "data": []}
@@ -281,14 +320,30 @@ def fmt_price(p):
     return f"{p:.6f}"
 
 
+
+STABLES = {"USDT", "USDC", "DAI", "BUSD", "TUSD", "FDUSD", "USDE", "USDS", "PYUSD",
+           "USD1", "USDG", "RLUSD", "USDD", "GUSD", "USDP", "FIGR_HELOC", "U",
+           "EURC", "EURT", "USTC", "USDT0", "USDX", "XAUT", "PAXG"}
+
+
+def is_stable(coin):
+    sym = (coin.get("symbol") or "").upper()
+    if sym in STABLES:
+        return True
+    price = float(coin.get("current_price") or 0)
+    ch = abs(float(coin.get("price_change_percentage_24h") or 0))
+    return 0.97 <= price <= 1.03 and ch < 0.5
+
+
 async def analyze_symbol(symbol):
     coin = await find_coin(symbol)
     if not coin or not coin.get("current_price"):
         return None
+    if is_stable(coin):
+        return None
 
     price = float(coin["current_price"])
-    ohlc = await api_get(f"/coins/{coin['id']}/ohlc",
-                         {"vs_currency": "usd", "days": "30"}) or []
+    ohlc = await get_ohlc(coin["id"], 30)
     closes = [float(x[4]) for x in ohlc]
     highs = [float(x[2]) for x in ohlc]
     lows = [float(x[3]) for x in ohlc]
@@ -332,6 +387,20 @@ async def analyze_symbol(symbol):
         reasons.append(f"افت ۲۴ساعته {ch24:.1f}٪")
 
     signal = "LONG" if score >= 2 else ("SHORT" if score <= -2 else "NEUTRAL")
+
+    # ── فیلتر رژیم بازار + هم‌گرایی چند تایم‌فریم
+    regime = await market_regime()
+    rf = regime_filter(signal, regime)
+    mtf = await mtf_confluence(coin["id"], signal)
+    if signal in ("LONG", "SHORT") and mtf["against"] >= 1:
+        # مخالفت تایم‌فریم بالاتر → سیگنال به خنثی تنزل می‌کند
+        reasons.append("⚠️ تایم‌فریم بالاتر مخالف بود → سیگنال تنزل یافت")
+        signal = "NEUTRAL"
+    elif signal in ("LONG", "SHORT") and mtf["agree"] == 2:
+        reasons.append("✅ تأیید هم‌زمان ۱ساعته و ۴ساعته")
+    if rf["lev_mult"] < 1.0 and signal in ("LONG", "SHORT"):
+        reasons.append("🛡 فیلتر رژیم بازار → اهرم نصف شد")
+
     risk = max(atr * 1.5 if atr else 0.0, price * 0.02)
     if signal == "SHORT":
         tp, sl = price - 2 * risk, price + risk
@@ -347,8 +416,442 @@ async def analyze_symbol(symbol):
         "support": min(lows[-30:]) if lows else price * 0.95,
         "resistance": max(highs[-30:]) if highs else price * 1.05,
         "signal": signal, "score": score, "reasons": reasons,
+        "regime": regime,
+        "lev_mult": rf["lev_mult"] if signal in ("LONG", "SHORT") else 1.0,
+        "regime_notes": rf["notes"],
+        "mtf": mtf, "coin_id": coin["id"],
         "volume": coin.get("total_volume"), "mcap": coin.get("market_cap"),
     }
+
+
+# ─────────────────── رژیم بازار و هم‌گرایی چند تایم‌فریم ───────────────────
+_regime_cache = {"ts": 0, "data": None}
+
+
+async def market_regime(force=False):
+    """رژیم کلی بازار: ترس‌وطمع + دامیننس BTC و روند ۲۴ساعته‌اش."""
+    now = time.time()
+    if not force and _regime_cache["data"] and now - _regime_cache["ts"] < 600:
+        return _regime_cache["data"]
+    fng_v, fng_txt = None, ""
+    try:
+        f = await api_get("/fng/?limit=1", base="https://api.alternative.me")
+        if f and f.get("data"):
+            fng_v = int(f["data"][0].get("value") or 0)
+            fng_txt = f["data"][0].get("value_classification", "")
+    except Exception as e:
+        print("regime fng error:", e)
+    dom, dom_chg = None, 0.0
+    try:
+        g = await api_get("/global")
+        if g and g.get("data"):
+            dom = float((g["data"].get("market_cap_percentage") or {}).get("btc") or 0)
+    except Exception as e:
+        print("regime global error:", e)
+    if dom:
+        conn = db()
+        c = conn.cursor()
+        c.execute("SELECT ts, dom FROM regime_snap ORDER BY ts DESC LIMIT 1")
+        row = c.fetchone()
+        if row and now - row[0] > 3600:
+            dom_chg = dom - float(row[1] or dom)
+        if not row or now - row[0] > 1800:
+            c.execute("INSERT INTO regime_snap(ts, dom, fng) VALUES(?,?,?)",
+                      (int(now), dom, fng_v or 0))
+            conn.commit()
+        conn.close()
+    regime = {"fng": fng_v, "fng_txt": fng_txt, "dom": dom, "dom_chg": dom_chg}
+    _regime_cache.update({"ts": now, "data": regime})
+    return regime
+
+
+FNG_FA = {"Extreme Fear": "ترس شدید", "Fear": "ترس", "Neutral": "خنثی",
+          "Greed": "طمع", "Extreme Greed": "طمع شدید"}
+
+
+def fng_fa(txt):
+    return FNG_FA.get((txt or "").strip(), txt or "")
+
+
+def regime_filter(signal, regime):
+    """فیلتر رژیم: در ترس شدید LONG و در طمع شدید SHORT مسدود/محدود می‌شود."""
+    fng = regime.get("fng") or 50
+    dom_chg = regime.get("dom_chg") or 0.0
+    notes, lev_mult, blocked = [], 1.0, False
+    if fng <= 20:
+        notes.append(f"ترس شدید (F&G={fng}) → ورودهای LONG پرریسک‌اند")
+        if signal == "LONG":
+            lev_mult = 0.5
+    elif fng <= 35:
+        notes.append(f"ترس بازار (F&G={fng}) → اهرم نصف")
+        lev_mult = 0.5
+    elif fng >= 80:
+        notes.append(f"طمع شدید (F&G={fng}) → ریسک ریزش ناگهانی")
+        if signal == "SHORT":
+            lev_mult = 0.5
+    elif fng >= 65:
+        notes.append(f"طمع بازار (F&G={fng}) → اهرم نصف")
+        lev_mult = 0.5
+    if dom_chg >= 1.0:
+        notes.append(f"دامیننس BTC {dom_chg:+.1f}٪ بالا رفته → فشار روی آلت‌کوین‌ها")
+        if signal == "LONG":
+            lev_mult = min(lev_mult, 0.5)
+    elif dom_chg <= -1.0:
+        notes.append(f"دامیننس BTC {dom_chg:+.1f}٪ پایین آمده → چرخش سرمایه به آلت‌ها")
+    return {"lev_mult": lev_mult, "notes": notes, "blocked": blocked}
+
+
+async def tf_trend(coin_id, days, label):
+    """روند یک تایم‌فریم با RSI و شیب میانگین متحرک."""
+    try:
+        ohlc = await get_ohlc(coin_id, days)
+        if len(ohlc) < 20:
+            await asyncio.sleep(1.5)
+            ohlc = await get_ohlc(coin_id, days, ttl=0)
+        closes = [float(x[4]) for x in ohlc]
+        if len(closes) < 20:
+            return {"label": label, "trend": "?", "rsi": None}
+        r = rsi(closes, 14)
+        sma = sum(closes[-20:]) / 20
+        prev = sum(closes[-25:-5]) / 20 if len(closes) >= 25 else sma
+        if closes[-1] > sma and sma >= prev:
+            t = "UP"
+        elif closes[-1] < sma and sma <= prev:
+            t = "DOWN"
+        else:
+            t = "FLAT"
+        return {"label": label, "trend": t, "rsi": r}
+    except Exception as e:
+        print("tf error:", e)
+        return {"label": label, "trend": "?", "rsi": None}
+
+
+async def mtf_confluence(coin_id, signal):
+    """هم‌گرایی ۱ساعته و ۴ساعته با سیگنال؛ اگر مخالف باشند سیگنال تضعیف می‌شود."""
+    tfs = [await tf_trend(coin_id, 1, "۱ساعته"), await tf_trend(coin_id, 7, "۴ساعته")]
+    agree, against = 0, 0
+    for t in tfs:
+        if signal == "LONG":
+            if t["trend"] == "UP":
+                agree += 1
+            elif t["trend"] == "DOWN":
+                against += 1
+        elif signal == "SHORT":
+            if t["trend"] == "DOWN":
+                agree += 1
+            elif t["trend"] == "UP":
+                against += 1
+    return {"tfs": tfs, "agree": agree, "against": against, "signal": signal,
+            "ok": against == 0 and agree >= 1}
+
+
+def mtf_text(mtf):
+    icons = {"UP": "📈 صعودی", "DOWN": "📉 نزولی", "FLAT": "➖ خنثی", "?": "❔ نامشخص"}
+    parts = [f"{t['label']}: {icons.get(t['trend'], '❔')}" for t in mtf["tfs"]]
+    if mtf.get("signal") == "NEUTRAL":
+        verdict = "🟡 سیگنال خنثی است"
+    else:
+        verdict = "✅ هم‌جهت با سیگنال" if mtf["ok"] else (
+            "⚠️ مخالف سیگنال" if mtf["against"] else "🟡 تأیید کامل نشد")
+    return " | ".join(parts) + f" → {verdict}"
+
+
+# ─────────────────── پیشنهاد ترید: اسپات / فیوچرز ───────────────────
+def trade_plan(a):
+    """از تحلیل تکنیکال، دو پلن جدا می‌سازد: اسپات (بدون اهرم) و فیوچرز (با اهرم)."""
+    price = a["price"]
+    r = a["rsi"]
+    sig = a["signal"]
+    ch24 = a["ch24"]
+    sup, res = a["support"], a["resistance"]
+    atr = max(a["tp"] - price, price * 0.01) / 2 if a["tp"] else price * 0.02
+    atr = abs(atr) or price * 0.02
+
+    # ── اسپات: فقط خرید، افق میان‌مدت، ورود پله‌ای روی اصلاح
+    spot_score = 0
+    spot_notes = []
+    if sig == "LONG":
+        spot_score += 2
+        spot_notes.append("سیگنال تکنیکال صعودی است")
+    elif sig == "SHORT":
+        spot_score -= 2
+        spot_notes.append("سیگنال نزولی؛ اسپات فعلاً صبر کند")
+    if r is not None and r < 35:
+        spot_score += 1
+        spot_notes.append("RSI در ناحیه اشباع فروش (مناسب خرید پله‌ای)")
+    elif r is not None and r > 65:
+        spot_score -= 1
+        spot_notes.append("RSI بالا؛ ورود اسپات ریسک دارد")
+    if price <= sup * 1.05:
+        spot_score += 1
+        spot_notes.append("قیمت نزدیک حمایت")
+    if price >= res * 0.97:
+        spot_score -= 1
+        spot_notes.append("قیمت زیر مقاومت؛ شکست تأیید نشده")
+
+    if spot_score >= 2:
+        spot_view = "خرید پله‌ای ✅"
+        spot_entry = min(price, sup + (price - sup) * 0.4)
+        spot_sl = sup * 0.97
+        spot_tp1 = res if res > price * 1.02 else price + 2 * atr
+        spot_tp2 = spot_tp1 + (spot_tp1 - spot_entry) * 0.6
+        spot_horizon = "چند روز تا چند هفته"
+    elif spot_score <= -1:
+        spot_view = "صبر / عدم ورود ⛔"
+        spot_entry = sup
+        spot_sl = sup * 0.94
+        spot_tp1 = price
+        spot_tp2 = res
+        spot_horizon = "تا برگشت به حمایت"
+    else:
+        spot_view = "نظاره‌گر 🟡"
+        spot_entry = sup + (price - sup) * 0.3
+        spot_sl = sup * 0.96
+        spot_tp1 = res
+        spot_tp2 = res * 1.05
+        spot_horizon = "منتظر تثبیت"
+
+    # ── فیوچرز: دو طرفه، اهرم پیشنهادی بر اساس ATR
+    atr_pct = atr / price * 100.0 if price else 2.0
+    lev = 3 if atr_pct < 2 else (5 if atr_pct < 4 else 10)
+    lev = max(1, int(round(lev * (a.get("lev_mult") or 1.0))))
+    if sig == "LONG":
+        fut_side = "LONG 🟢"
+        fut_entry = price
+        fut_sl = price - 1.2 * atr
+        fut_tp1 = price + 1.8 * atr
+        fut_tp2 = price + 3.0 * atr
+    elif sig == "SHORT":
+        fut_side = "SHORT 🔴"
+        fut_entry = price
+        fut_sl = price + 1.2 * atr
+        fut_tp1 = price - 1.8 * atr
+        fut_tp2 = price - 3.0 * atr
+    else:
+        fut_side = "بدون پوزیشن 🟡"
+        fut_entry = price
+        fut_sl = price - 1.2 * atr
+        fut_tp1 = price + 1.8 * atr
+        fut_tp2 = price + 3.0 * atr
+
+    rr = abs(fut_tp1 - fut_entry) / abs(fut_entry - fut_sl) if fut_entry != fut_sl else 0
+    liq = price * (1 - 1.0 / lev * 0.9) if sig != "SHORT" else price * (1 + 1.0 / lev * 0.9)
+
+    return {
+        "spot": {"view": spot_view, "score": spot_score, "entry": spot_entry,
+                 "sl": spot_sl, "tp1": spot_tp1, "tp2": spot_tp2,
+                 "horizon": spot_horizon, "notes": spot_notes},
+        "fut": {"side": fut_side, "lev": lev, "entry": fut_entry, "sl": fut_sl,
+                "tp1": fut_tp1, "tp2": fut_tp2, "rr": rr, "liq": liq,
+                "atr_pct": atr_pct},
+    }
+
+
+def plan_text(a):
+    p = trade_plan(a)
+    sp, ft = p["spot"], p["fut"]
+    notes = "\n".join(f"├ {html.escape(n)}" for n in sp["notes"]) or "├ دیتای کافی نبود"
+    return (
+        "\n\n🅰️ <b>پیشنهاد اسپات (بدون اهرم)</b>\n"
+        f"├ نظر: <b>{sp['view']}</b>\n"
+        f"├ ورود پله‌ای: <code>${fmt_price(sp['entry'])}</code>\n"
+        f"├ هدف ۱: <code>${fmt_price(sp['tp1'])}</code>\n"
+        f"├ هدف ۲: <code>${fmt_price(sp['tp2'])}</code>\n"
+        f"├ حد ضرر: <code>${fmt_price(sp['sl'])}</code>\n"
+        f"└ افق نگهداری: {sp['horizon']}\n"
+        f"{notes}\n\n"
+        "🅱️ <b>پیشنهاد فیوچرز (اهرم‌دار)</b>\n"
+        f"├ جهت: <b>{ft['side']}</b>\n"
+        f"├ اهرم پیشنهادی: <b>{ft['lev']}x</b> (ایزوله)\n"
+        f"├ ورود: <code>${fmt_price(ft['entry'])}</code>\n"
+        f"├ هدف ۱: <code>${fmt_price(ft['tp1'])}</code>\n"
+        f"├ هدف ۲: <code>${fmt_price(ft['tp2'])}</code>\n"
+        f"├ حد ضرر: <code>${fmt_price(ft['sl'])}</code>\n"
+        f"├ R/R هدف ۱: <b>{ft['rr']:.2f}</b>\n"
+        f"└ ⚠️ لیکویید تقریبی: <code>${fmt_price(ft['liq'])}</code>\n"
+        f"<i>نوسان ATR: {ft['atr_pct']:.2f}% — اهرم بالاتر از این، ریسک لیکویید دارد.</i>"
+        + _context_block(a)
+    )
+
+
+def _context_block(a):
+    out = []
+    mtf = a.get("mtf")
+    if mtf:
+        out.append(f"\n\n🧭 <b>هم‌گرایی تایم‌فریم</b>\n└ {mtf_text(mtf)}")
+    rg = a.get("regime") or {}
+    if rg.get("fng") is not None:
+        dom = f"{rg['dom']:.1f}%" if rg.get("dom") else "—"
+        blk = [f"\n\n🌡 <b>رژیم بازار</b>",
+               f"├ ترس و طمع: <b>{rg['fng']}</b> ({html.escape(fng_fa(rg.get('fng_txt')) )})",
+               f"├ دامیننس BTC: <b>{dom}</b> ({rg.get('dom_chg') or 0:+.2f}٪)"]
+        for n in (a.get("regime_notes") or []):
+            blk.append(f"├ {html.escape(n)}")
+        blk.append(f"└ اثر روی پیشنهاد: <b>{'اهرم نصف شد 🛡' if (a.get('lev_mult') or 1) < 1 else 'بدون محدودیت ✅'}</b>")
+        out.append("\n".join(blk))
+    return "".join(out)
+
+
+# ─────────────────── ثبت و ارزیابی پیشنهادها ───────────────────
+def save_prediction(a):
+    """هر سیگنال غیرخنثی را به‌عنوان یک پیشنهاد برای ارزیابی آینده ثبت می‌کند."""
+    if a["signal"] not in ("LONG", "SHORT"):
+        return None
+    p = trade_plan(a)
+    ft = p["fut"]
+    conn = db()
+    c = conn.cursor()
+    c.execute("SELECT id FROM predictions WHERE symbol=? AND signal=? "
+              "AND status='OPEN'", (a["symbol"], a["signal"]))
+    if c.fetchone():
+        conn.close()
+        return None
+    c.execute("INSERT INTO predictions(symbol, kind, signal, entry, tp1, tp2, sl, ts) "
+              "VALUES(?,?,?,?,?,?,?,?)",
+              (a["symbol"], "fut", a["signal"], a["price"],
+               ft["tp1"], ft["tp2"], ft["sl"], int(time.time())))
+    pid = c.lastrowid
+    conn.commit()
+    conn.close()
+    return pid
+
+
+def open_predictions(limit=10):
+    conn = db()
+    c = conn.cursor()
+    c.execute("SELECT id, symbol, signal, entry, tp1, tp2, sl, ts FROM predictions "
+              "WHERE status='OPEN' ORDER BY id DESC LIMIT ?", (limit,))
+    rows = c.fetchall()
+    conn.close()
+    return rows
+
+
+def last_predictions(limit=10):
+    conn = db()
+    c = conn.cursor()
+    c.execute("SELECT id, symbol, signal, entry, tp1, tp2, sl, ts, status, "
+              "result, exit_price, closed_ts FROM predictions "
+              "ORDER BY id DESC LIMIT ?", (limit,))
+    rows = c.fetchall()
+    conn.close()
+    return rows
+
+
+def close_prediction(pid, status, result, exit_price, max_up, max_down):
+    conn = db()
+    conn.execute("UPDATE predictions SET status=?, result=?, exit_price=?, "
+                 "closed_ts=?, max_up=?, max_down=? WHERE id=?",
+                 (status, result, exit_price, int(time.time()),
+                  max_up, max_down, pid))
+    conn.commit()
+    conn.close()
+
+
+def eval_summary():
+    conn = db()
+    c = conn.cursor()
+    c.execute("SELECT COUNT(*) FROM predictions")
+    total = c.fetchone()[0]
+    c.execute("SELECT COUNT(*) FROM predictions WHERE status='OPEN'")
+    open_n = c.fetchone()[0]
+    c.execute("SELECT COUNT(*) FROM predictions WHERE result='CORRECT'")
+    correct = c.fetchone()[0]
+    c.execute("SELECT COUNT(*) FROM predictions WHERE result='TP1'")
+    tp1 = c.fetchone()[0]
+    c.execute("SELECT COUNT(*) FROM predictions WHERE result='TP2'")
+    tp2 = c.fetchone()[0]
+    c.execute("SELECT COUNT(*) FROM predictions WHERE result='SL'")
+    sl = c.fetchone()[0]
+    conn.close()
+    closed = total - open_n
+    correct = correct + tp1 + tp2
+    acc = (correct / closed * 100.0) if closed else 0.0
+    tpr = ((tp1 + tp2) / closed * 100.0) if closed else 0.0
+    return {"total": total, "open": open_n, "closed": closed,
+            "correct": correct, "tp1": tp1, "tp2": tp2, "sl": sl,
+            "acc": acc, "tp_rate": tpr}
+
+
+async def eval_predictions():
+    """پیشنهادهای باز را با قیمت واقعی چک می‌کند: هدف خورد؟ حدضرر خورد؟"""
+    rows = open_predictions(20)
+    if not rows:
+        return 0
+    markets = await get_markets(force=True)
+    price_map = {}
+    for c in markets or []:
+        price_map[(c.get("symbol") or "").upper()] = float(c.get("current_price") or 0)
+    closed_n = 0
+    for pid, sym, sig, entry, tp1, tp2, sl, ts in rows:
+        price = price_map.get(sym)
+        if not price:
+            continue
+        up = (price - entry) / entry * 100.0 if entry else 0
+        dn = up
+        if sig == "LONG":
+            if price >= tp2:
+                close_prediction(pid, "CLOSED", "TP2", price, up, dn); closed_n += 1
+            elif price >= tp1:
+                close_prediction(pid, "CLOSED", "TP1", price, up, dn); closed_n += 1
+            elif price <= sl:
+                close_prediction(pid, "CLOSED", "SL", price, up, dn); closed_n += 1
+            elif time.time() - ts > 7 * 86400:
+                res = "CORRECT" if price > entry else "WRONG"
+                close_prediction(pid, "CLOSED", res, price, up, dn); closed_n += 1
+        else:
+            if price <= tp2:
+                close_prediction(pid, "CLOSED", "TP2", price, up, dn); closed_n += 1
+            elif price <= tp1:
+                close_prediction(pid, "CLOSED", "TP1", price, up, dn); closed_n += 1
+            elif price >= sl:
+                close_prediction(pid, "CLOSED", "SL", price, up, dn); closed_n += 1
+            elif time.time() - ts > 7 * 86400:
+                res = "CORRECT" if price < entry else "WRONG"
+                close_prediction(pid, "CLOSED", res, price, up, dn); closed_n += 1
+    return closed_n
+
+
+def eval_text():
+    s = eval_summary()
+    rows = last_predictions(10)
+    lines = ["╭── 🧪 <b>عملکرد ربات (۱۰ پیشنهاد آخر)</b> ──╮",
+             f"│ 📌 کل پیشنهادها: <b>{s['total']}</b>",
+             f"│ 🔓 باز: <b>{s['open']}</b> | 🔒 بسته: <b>{s['closed']}</b>",
+             f"│ ✅ درست: <b>{s['correct']}</b> | ❌ غلط: <b>{s['closed'] - s['correct']}</b>",
+             f"│ 🎯 هدف ۱: <b>{s['tp1']}</b> | 🎯 هدف ۲: <b>{s['tp2']}</b>",
+             f"│ 🛑 حدضرر: <b>{s['sl']}</b>",
+             f"│ 📊 دقت پیش‌بینی: <b>{s['acc']:.1f}%</b>",
+             f"│ 🏁 تحقق اهداف: <b>{s['tp_rate']:.1f}%</b>",
+             "╰──────────────────────────────╯", ""]
+    if not rows:
+        lines.append("هنوز پیشنهادی ثبت نشده. کافیست یک نماد را تحلیل کنی تا سیگنال‌ها ثبت شوند.")
+        return "\n".join(lines)
+    icons = {"TP2": "🎯🎯", "TP1": "🎯", "SL": "🛑", "CORRECT": "✅",
+             "WRONG": "❌", "": "⏳"}
+    for pid, sym, sig, entry, tp1, tp2, sl, ts, status, result, exit_p, cts in rows:
+        ic = icons.get(result, "⏳")
+        side = "LONG 🟢" if sig == "LONG" else "SHORT 🔴"
+        if status == "OPEN":
+            lines.append(f"{ic} <b>{sym}</b> {side} — ورود <code>${fmt_price(entry)}</code> "
+                         f"| هدف <code>${fmt_price(tp1)}</code> | در حال پیگیری")
+        else:
+            chg = (exit_p - entry) / entry * 100.0 if entry else 0
+            if sig == "SHORT":
+                chg = -chg
+            lines.append(f"{ic} <b>{sym}</b> {side} — ورود <code>${fmt_price(entry)}</code> "
+                         f"→ خروج <code>${fmt_price(exit_p)}</code> ({chg:+.2f}%)")
+    lines.append("\n<i>هر پیشنهاد حداکثر ۷ روز پیگیری می‌شود؛ سپس درست/غلط ثبت می‌شود.</i>")
+    return "\n".join(lines)
+
+
+async def eval_loop(app):
+    await asyncio.sleep(60)
+    while True:
+        try:
+            await eval_predictions()
+        except Exception as e:
+            print("eval loop error:", e)
+        await asyncio.sleep(600)
 
 
 # ───────────────────────── اخبار ─────────────────────────
@@ -682,7 +1185,7 @@ def analysis_text(a, count):
         f"│ 💰 قیمت لحظه‌ای: <code>${fmt_price(a['price'])}</code>\n"
         f"│ 📈 سیگنال: <b>{sig_fa}</b>\n"
         f"│ 💾 سابقه تحلیل: <b>{count}</b> بار\n"
-        f"│ 🕒 {datetime.now().strftime('%H:%M:%S')}\n"
+        f"│ 🕒 {time.strftime('%H:%M:%S', time.gmtime(time.time() + IR_TZ_OFFSET))} تهران\n"
         f"╰───────────────────────────╯\n\n"
         f"🎯 <b>نقاط کلیدی</b>\n"
         f"├ 🟢 ورود: <code>${fmt_price(a['entry'])}</code>\n"
@@ -691,8 +1194,9 @@ def analysis_text(a, count):
         f"├ 🛡 حمایت: <code>${fmt_price(a['support'])}</code>\n"
         f"└ 🚧 مقاومت: <code>${fmt_price(a['resistance'])}</code>\n\n"
         f"🧠 <b>دلایل</b>\n{reasons}\n\n"
-        f"📊 RSI: <b>{rsi_txt}</b> | 24h: <b>{a['ch24']:+.2f}%</b> | 7d: <b>{a['ch7']:+.2f}%</b>\n"
-        f"⚖️ <i>تحلیل خودکار است و توصیه سرمایه‌گذاری نیست.</i>"
+        f"📊 RSI: <b>{rsi_txt}</b> | 24h: <b>{a['ch24']:+.2f}%</b> | 7d: <b>{a['ch7']:+.2f}%</b>"
+        + plan_text(a) +
+        "\n\n⚖️ <i>تحلیل خودکار است و توصیه سرمایه‌گذاری نیست.</i>"
     )
 
 
@@ -701,11 +1205,12 @@ def main_menu():
         [InlineKeyboardButton("📊 تحلیل ارز", callback_data="btn_analyze"),
          InlineKeyboardButton("🚀 پامپ و داغ‌ها", callback_data="btn_pumps")],
         [InlineKeyboardButton("⭐ واچ‌لیست من", callback_data="btn_watchlist"),
-         InlineKeyboardButton("📰 اخبار و سنتیمنت", callback_data="btn_news")],
+         InlineKeyboardButton("🧮 ماشین‌حساب ریسک", callback_data="btn_calc")],
         [InlineKeyboardButton("📰 اخبار لحظه‌ای", callback_data="btn_news"),
          InlineKeyboardButton("🗓 خلاصه روزانه", callback_data="btn_digest")],
         [InlineKeyboardButton("⚡ رادار لحظه‌ای", callback_data="btn_rt"),
-         InlineKeyboardButton("⚙️ وضعیت ربات", callback_data="btn_status")],
+         InlineKeyboardButton("🧪 عملکرد ربات", callback_data="btn_eval")],
+        [InlineKeyboardButton("⚙️ وضعیت ربات", callback_data="btn_status")],
     ])
 
 
@@ -734,8 +1239,13 @@ START_TEXT = (
         "├ 🚀 اسکنر پامپ و ارزهای داغ\n"
         "├ 💾 حافظه تاریخچه تحلیل‌ها\n"
         "├ 🎨 بنر گرافیکی خودکار\n"
+        "├ ⚡ رادار لحظه‌ای کندل ۱ دقیقه‌ای\n"
+        "├ 📰 اخبار ترجمه‌شده + خلاصه روزانه\n"
+        "├ 🧮 ماشین‌حساب ریسک و حجم پوزیشن\n"
+        "├ 🅰️🅱️ پلن جدا اسپات و فیوچرز هر پیشنهاد\n"
+        "├ 🧪 ارزیابی خودکار دقت پیش‌بینی‌ها\n"
         "└ ⭐ واچ‌لیست + هشدار خودکار پس‌زمینه\n\n"
-        "دستورها: <code>/add BTC</code> ، <code>/remove BTC</code> ، <code>/list</code>\n"
+        "دستورها: <code>/add BTC</code> ، <code>/list</code> ، <code>/rt on</code> ، <code>/news</code> ، <code>/digest</code> ، <code>/calc</code> ، <code>/eval</code> ، <code>/help</code>\n"
         "یا فقط نماد رو بفرست (مثل <code>ETH</code> یا «بیت کوین»)."
 )
 
@@ -787,6 +1297,8 @@ async def action(data, msg, uid, context, edit=True):
             vol = float(c.get("total_volume") or 0)
             mc = float(c.get("market_cap") or 0) or 1
             ratio = vol / mc
+            if is_stable(c):
+                continue
             if ch >= 8 and ratio >= 0.05:
                 hot.append((ch, ratio, c))
         hot.sort(key=lambda x: x[0], reverse=True)
@@ -900,12 +1412,33 @@ async def action(data, msg, uid, context, edit=True):
         await send(
             "╭── ⚡ <b>رادار لحظه‌ای</b> ──╮\n"
             f"│ وضعیت تو: <b>{'روشن ✅' if on else 'خاموش 🔕'}</b>\n"
-            f"│ ⏱ هر {RT_INTERVAL} ثانیه، کندل ۱ دقیقه‌ای\n"
+            "│ ⏱ هر ۲۰ ثانیه، کندل ۱ دقیقه‌ای\n"
             f"│ 🎯 نمادها: <code>{syms}</code>\n"
             "╰──────────────────────╯\n\n"
             "روشن/خاموش: <code>/rt on</code> یا <code>/rt off</code>\n"
             "افزودن نماد: <code>/add SOL</code> (به رادار هم اضافه می‌شود)",
             parse_mode="HTML", reply_markup=rt_btn(on))
+        return
+
+    if data == "btn_calc":
+        await send(
+            "╭── 🧮 <b>ماشین‌حساب ریسک</b> ──╮\n"
+            "│ حجم پوزیشن رو دقیق حساب کن:\n"
+            "│ <code>/calc ورود حدضرر سرمایه ریسک٪</code>\n"
+            "│ مثال: <code>/calc 60000 58000 1000 2</code>\n"
+            "│ یعنی ورود ۶۰٬۰۰۰، حدضرر ۵۸٬۰۰۰،\n"
+            "│ سرمایه ۱۰۰۰ دلار، ریسک ۲٪\n"
+            "╰──────────────────────────╯",
+            parse_mode="HTML", reply_markup=back_btn())
+        return
+
+    if data == "btn_eval":
+        await send("⏳ دارم پیشنهادهای قبلی رو با قیمت واقعی چک می‌کنم...")
+        try:
+            await eval_predictions()
+        except Exception as e:
+            print("eval error:", e)
+        await send(eval_text(), parse_mode="HTML", reply_markup=back_btn())
         return
 
     if data == "btn_status":
@@ -920,8 +1453,8 @@ async def action(data, msg, uid, context, edit=True):
             "╭── ⚙️ <b>وضعیت ربات</b> ──╮\n"
             f"│ 💾 کل تحلیل‌های ذخیره‌شده: <b>{n_hist}</b>\n"
             f"│ ⭐ کل واچ‌لیست‌ها: <b>{n_wl}</b>\n"
-            f"│ ⏱ اسکن تحلیل: <b>{SCAN_INTERVAL // 60} دقیقه</b>\n"
-            f"│ ⚡ رادار لحظه‌ای: <b>هر {RT_INTERVAL} ثانیه</b>\n"
+            "│ ⏱ اسکن تحلیل: <b>۵ دقیقه</b>\n"
+            "│ ⚡ رادار لحظه‌ای: <b>هر ۲۰ ثانیه</b>\n"
             "│ 🟢 وضعیت: فعال\n"
             "╰──────────────────────╯",
             parse_mode="HTML", reply_markup=back_btn())
@@ -1024,12 +1557,17 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     a = await analyze_symbol(sym)
     if not a:
+        if sym in STABLES:
+            return await msg.edit_text(
+                f"🪙 <b>{sym}</b> یک استیبل‌کوین است؛ تحلیل تکنیکال و سیگنال برای آن معنا ندارد.",
+                parse_mode="HTML")
         return await msg.edit_text(
             f"❌ نماد <b>{sym}</b> پیدا نشد یا دیتاش در دسترس نیست.", parse_mode="HTML")
 
     prev = last_analysis(a["symbol"])
     if prev is None or prev[1] != a["signal"]:
         save_analysis(a["symbol"], a["price"], a["signal"], a["rsi"])
+        save_prediction(a)
     cnt = count_analysis(a["symbol"])
 
     await msg.edit_text(analysis_text(a, cnt), parse_mode="HTML")
@@ -1038,7 +1576,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             photo=make_banner(a), caption=f"🎨 بنر ستاپ {a['symbol']}/USDT")
     except Exception as e:
         print("banner error:", e)
-    await update.message.reply_text("ادامه؟", reply_markup=main_menu())
+    await update.message.reply_text(
+        "📊 نماد دیگه‌ای می‌خوای؟ فقط بفرستش. یا از منوی زیر انتخاب کن.",
+        reply_markup=main_menu())
 
 
 # ───────────────────────── رادار لحظه‌ای ─────────────────────────
@@ -1150,7 +1690,7 @@ async def rt_alert_text(sym, kind, chg, vmult, price):
         f"├ 💰 قیمت: <code>${fmt_price(price)}</code>\n"
         f"├ 📊 تغییر کندل ۱ دقیقه: <b>{chg:+.2f}%</b>\n"
         f"├ 💦 حجم: <b>{vmult:.1f}×</b> میانگین ۲۰ کندل\n"
-        f"└ 🕒 {datetime.now().strftime('%H:%M:%S')} — کندل ۱ دقیقه‌ای"
+        f"└ 🕒 {time.strftime('%H:%M:%S', time.gmtime(time.time() + IR_TZ_OFFSET))} تهران — کندل ۱ دقیقه‌ای"
     )
 
 
@@ -1207,6 +1747,7 @@ async def scan_watchlists(app):
             changed = (prev is None) or (prev[1] != a["signal"])
             if changed:
                 save_analysis(a["symbol"], a["price"], a["signal"], a["rsi"])
+                save_prediction(a)
 
             conn = db()
             c = conn.cursor()
@@ -1250,11 +1791,18 @@ async def scanner_loop(app):
         await asyncio.sleep(SCAN_INTERVAL)
 
 
+async def post_shutdown(app):
+    global _session
+    if _session and not _session.closed:
+        await _session.close()
+
+
 async def post_init(app):
     asyncio.create_task(scanner_loop(app))
     asyncio.create_task(rt_loop(app))
     asyncio.create_task(news_loop(app))
     asyncio.create_task(digest_loop(app))
+    asyncio.create_task(eval_loop(app))
 
 
 async def rt_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1275,7 +1823,7 @@ async def rt_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if val:
         await update.message.reply_text(
             "⚡ <b>رادار لحظه‌ای روشن شد.</b>\n"
-            f"هر {RT_INTERVAL} ثانیه کندل‌های ۱ دقیقه‌ای چک می‌شن و هر جهش، ریزش، "
+            "هر ۲۰ ثانیه کندل‌های ۱ دقیقه‌ای چک می‌شن و هر جهش، ریزش، "
             "انفجار حجم یا شکست سقف/کف رو در لحظه خبر می‌دم.\n"
             "نمادهای تحت پوشش: " + " ، ".join(f"<code>{x}</code>" for x in rt_symbols()),
             parse_mode="HTML")
@@ -1324,6 +1872,15 @@ async def calc_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parse_mode="HTML")
 
 
+async def eval_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = await update.message.reply_text("⏳ دارم پیشنهادها رو ارزیابی می‌کنم...")
+    try:
+        await eval_predictions()
+    except Exception as e:
+        print("eval error:", e)
+    await msg.edit_text(eval_text(), parse_mode="HTML")
+
+
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "╭── 📖 <b>راهنمای ربات</b> ──╮\n"
@@ -1336,6 +1893,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "│ <code>/digest</code> خلاصه روزانه بازار\n"
         "│ <code>/digest on | off</code> ارسال خودکار ۹ صبح تهران\n"
         "│ <code>/calc ورود حدضرر سرمایه ریسک٪</code> حجم پوزیشن\n"
+        "│ <code>/eval</code> عملکرد ربات و دقت پیش‌بینی‌ها\n"
         "│ <code>/status</code> وضعیت ربات\n"
         "╰──────────────────────╯\n\n"
         "کافیست نماد را بفرستی (مثل <code>BTC</code>) تا تحلیل کامل بگیری.",
@@ -1363,7 +1921,7 @@ async def digest_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         conn.close()
         await update.message.reply_text(
             f"🗓 خلاصه روزانه {'روشن ✅' if val else 'خاموش 🔕'} شد. "
-            f"ساعت {DIGEST_HOUR_IR}:00 به وقت تهران ارسال می‌شه."
+            "ساعت ۹:۰۰ صبح به وقت تهران ارسال می‌شه."
             if val else "🗓 خلاصه روزانه خاموش شد.")
         return
     txt = await build_digest()
@@ -1386,7 +1944,8 @@ def main():
         print("❌ توکن ربات رو تنظیم کن (متغیر BOT_TOKEN یا داخل کد).")
         return
     init_db()
-    app = ApplicationBuilder().token(TOKEN).post_init(post_init).build()
+    app = (ApplicationBuilder().token(TOKEN)
+           .post_init(post_init).post_shutdown(post_shutdown).build())
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("add", add_watchlist))
     app.add_handler(CommandHandler("remove", remove_watchlist))
@@ -1396,6 +1955,7 @@ def main():
     app.add_handler(CommandHandler(["help", "commands"], help_command))
     app.add_handler(CommandHandler("calc", calc_command))
     app.add_handler(CommandHandler("digest", digest_command))
+    app.add_handler(CommandHandler("eval", eval_command))
     app.add_handler(CommandHandler(list(OLD_COMMANDS), old_command))
     app.add_handler(CallbackQueryHandler(button_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
