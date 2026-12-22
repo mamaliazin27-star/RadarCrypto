@@ -57,6 +57,37 @@ RT_BASES = [
 ]
 API = "https://api.coingecko.com/api/v3"
 
+# ── رصد جهت بازار روی نمادهای پیشنهادی ربات ──
+TRACK_INTERVAL = 180     # هر ۳ دقیقه جهت/مومنتوم نمادهای رصدشده چک می‌شه
+TRACK_MAX = 30           # حداکثر نماد رصدشده
+TRACK_EXPIRE = 7 * 86400 # نماد بعد از ۷ روز بی‌استفاده از رصد خارج می‌شه
+TRACK_MOVE = 0.35        # آستانه تشخیص جهت (درصد)
+
+# ── ردیاب نهنگ (معاملات بزرگ) ──
+WHALE_INTERVAL = 45      # هر ۴۵ ثانیه معاملات اخیر چک می‌شن
+WHALE_MIN_USD = 250000   # حداقل ارزش معامله برای «نهنگ»
+WHALE_MEGA_USD = 1000000 # نهنگ بزرگ
+WHALE_COOLDOWN = 600     # هر نماد حداکثر هر ۱۰ دقیقه یک هشدار نهنگ
+WHALE_MAX_ALERTS = 3     # حداکثر هشدار در هر دور اسکن
+WHALE_BASES = [
+    ("https://api.mexc.com/api/v3/trades?symbol={s}USDT&limit=100", "mexc"),
+    ("https://api.gateio.ws/api/v4/spot/trades?currency_pair={s}_USDT&limit=100", "gate"),
+]
+
+# ── کانال‌های سیگنال تلگرام (جمع‌بندی جهت بازار) ──
+CH_FEEDS = [
+    ("cryptosignals", "Crypto Signals"),
+    ("Crypto_Signals_Free", "Crypto Signals Free"),
+    ("binancekillers", "Binance Killers"),
+    ("BitcoinBullets", "Bitcoin Bullets"),
+    ("CryptoNuke", "CryptoNuke"),
+    ("signals", "Signals"),
+]
+CH_RSS = "https://rsshub.rssforever.com/telegram/channel/{ch}"
+CH_INTERVAL = 1200       # هر ۲۰ دقیقه کانال‌ها تازه می‌شن
+CH_MAX_AGE = 36 * 3600   # فقط پست‌های ۳۶ ساعت اخیر
+CH_WEIGHT = 1            # وزن هر کانال هم‌جهت در امتیاز تحلیل
+
 # ── اخبار و خلاصه روزانه ──
 NEWS_FEEDS = [
     ("Cointelegraph", "https://cointelegraph.com/rss"),
@@ -115,6 +146,29 @@ def init_db():
         max_down REAL DEFAULT 0)""")
     c.execute("""CREATE TABLE IF NOT EXISTS regime_snap(
         id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, dom REAL, fng INTEGER)""")
+    c.execute("""CREATE TABLE IF NOT EXISTS tracked(
+        symbol TEXT PRIMARY KEY, ts INTEGER, first_price REAL,
+        last_price REAL, last_ts INTEGER, dir TEXT DEFAULT 'FLAT')""")
+    c.execute("""CREATE TABLE IF NOT EXISTS track_snap(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, symbol TEXT, ts INTEGER,
+        price REAL, chg15 REAL, chg60 REAL, dir TEXT)""")
+    c.execute("""CREATE TABLE IF NOT EXISTS whale_alerts(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, symbol TEXT, side TEXT,
+        ts INTEGER, usd REAL, price REAL, qty REAL)""")
+    c.execute("""CREATE TABLE IF NOT EXISTS alert_subs(
+        user_id INTEGER, kind TEXT, enabled INTEGER DEFAULT 1,
+        PRIMARY KEY(user_id, kind))""")
+    c.execute("""CREATE TABLE IF NOT EXISTS ch_signals(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT, symbol TEXT,
+        bias TEXT, ts INTEGER, link TEXT, txt TEXT)""")
+    c.execute("""CREATE TABLE IF NOT EXISTS ch_seen(
+        link TEXT PRIMARY KEY, ts INTEGER)""")
+    for col, typ in (("entry", "REAL"), ("t1", "REAL"), ("t2", "REAL"),
+                     ("t3", "REAL"), ("invalid", "REAL")):
+        try:
+            c.execute(f"ALTER TABLE ch_signals ADD COLUMN {col} {typ}")
+        except Exception:
+            pass
     c.execute("""CREATE TABLE IF NOT EXISTS eval_stats(
         id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER,
         total INTEGER, correct INTEGER, tp1_hit INTEGER, tp2_hit INTEGER,
@@ -191,7 +245,7 @@ API_MIN_GAP = 0.35          # فاصله حداقلی بین دو درخواست
 _ohlc_cache = {}            # (coin_id, days) -> (ts, data)
 
 
-async def api_get(url, params=None, base=API):
+async def api_get(url, params=None, base=API, raw=False):
     last_err = None
     for attempt in range(4):
         try:
@@ -386,6 +440,15 @@ async def analyze_symbol(symbol):
         score -= 1
         reasons.append(f"افت ۲۴ساعته {ch24:.1f}٪")
 
+    # ── هم‌جهتی با کانال‌های سیگنال تلگرام
+    ch = channel_consensus((coin.get("symbol") or symbol).upper())
+    if ch["n"] >= 1 and ch["bias"] == "BULL" and ch["bull"] > ch["bear"]:
+        score += CH_WEIGHT
+        reasons.append(f"📡 کانال‌های سیگنال صعودی ({ch['bull']} در برابر {ch['bear']})")
+    elif ch["n"] >= 1 and ch["bias"] == "BEAR" and ch["bear"] > ch["bull"]:
+        score -= CH_WEIGHT
+        reasons.append(f"📡 کانال‌های سیگنال نزولی ({ch['bear']} در برابر {ch['bull']})")
+
     signal = "LONG" if score >= 2 else ("SHORT" if score <= -2 else "NEUTRAL")
 
     # ── فیلتر رژیم بازار + هم‌گرایی چند تایم‌فریم
@@ -419,7 +482,8 @@ async def analyze_symbol(symbol):
         "regime": regime,
         "lev_mult": rf["lev_mult"] if signal in ("LONG", "SHORT") else 1.0,
         "regime_notes": rf["notes"],
-        "mtf": mtf, "coin_id": coin["id"],
+        "mtf": mtf, "coin_id": coin["id"], "ch": ch,
+        "closes": closes[-40:],
         "volume": coin.get("total_volume"), "mcap": coin.get("market_cap"),
     }
 
@@ -854,6 +918,217 @@ async def eval_loop(app):
         await asyncio.sleep(600)
 
 
+# ─────────────────── جمع‌بندی کانال‌های سیگنال تلگرام ───────────────────
+BULL_WORDS = ("bullish", "long", "buy", "target", "targets", "tp1", "tp2", "accumulate",
+              "breakout", "pump", "upward", "higher", "support holds", "بخر", "صعودی", "خرید")
+BEAR_WORDS = ("bearish", "short", "sell", "dump", "invalid", "invalidation", "breakdown",
+              "lower", "rejected", "drop", "downside", "فروش", "نزولی")
+SYM_RE = re.compile(r"[\$#]([A-Za-z][A-Za-z0-9]{1,5})\b")
+SKIP_SYM = {"USD", "USDT", "USDC", "BUSD", "DAI", "LONG", "SHORT", "TP", "SL", "VIP",
+            "BTC", "ETH", "TOTAL", "ALTCOINS", "MARKET", "UPDATE", "PLAN", "NEWS"}
+
+
+def ch_bias(txt):
+    low = txt.lower()
+    b = sum(1 for w in BULL_WORDS if re.search(r"\b" + re.escape(w), low))
+    r = sum(1 for w in BEAR_WORDS if re.search(r"\b" + re.escape(w), low))
+    # پست‌های ستاپ‌محور: «Entry / Targets / Invalid» بدون کلمه صریح
+    if re.search(r"\b(entry|targets?|tp1|tp2)\b", low) and not re.search(r"\b(short|sell)\b", low):
+        b += 1
+    if re.search(r"\b(invalid|invalidation|stop)\b", low) and re.search(r"\b(short|sell)\b", low):
+        r += 1
+    if b > r:
+        return "BULL"
+    if r > b:
+        return "BEAR"
+    return "FLAT"
+
+
+NUM_RE = re.compile(r"(\d+(?:[.,]\d+)?)")
+
+
+def _nums(seg, limit=4):
+    out = []
+    for m in NUM_RE.findall(seg):
+        try:
+            v = float(m.replace(",", ""))
+        except Exception:
+            continue
+        if v > 0:
+            out.append(v)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def ch_levels(body):
+    """استخراج ورود / تارگت‌ها / حد ابطال از متن پست کانال."""
+    low = body.lower()
+    lv = {"entry": None, "t1": None, "t2": None, "t3": None, "invalid": None}
+
+    def seg(start_kw, end_kws):
+        i = low.find(start_kw)
+        if i < 0:
+            return ""
+        j = len(low)
+        for e in end_kws:
+            k = low.find(e, i + len(start_kw))
+            if k > 0:
+                j = min(j, k)
+        return body[i:j]
+
+    ent = _nums(seg("entry", ["target", "tp", "invalid", "stop", "take"]), 2)
+    if ent:
+        lv["entry"] = sum(ent) / len(ent)
+    tg = _nums(seg("target", ["invalid", "stop", "entry"]), 3)
+    for i, v in enumerate(tg):
+        lv[f"t{i+1}"] = v
+    inv = _nums(seg("invalid", ["entry", "target"]), 1)
+    if inv:
+        lv["invalid"] = inv[0]
+    return lv
+
+
+def ch_parse(xml_bytes, source):
+    """استخراج نماد + جهت از پست‌های یک کانال."""
+    try:
+        txt = xml_bytes.decode("utf-8", "ignore")
+    except Exception:
+        return []
+    out = []
+    for it in re.findall(r"<item>(.*?)</item>", txt, re.S):
+        link = re.search(r"<link>(.*?)</link>", it, re.S)
+        desc = re.search(r"<description>(.*?)</description>", it, re.S)
+        date = re.search(r"<pubDate>(.*?)</pubDate>", it, re.S)
+        if not desc:
+            continue
+        body = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html.unescape(desc.group(1)))).strip()
+        if not body:
+            continue
+        ts = int(time.time())
+        if date:
+            try:
+                from email.utils import parsedate_to_datetime
+                ts = int(parsedate_to_datetime(date.group(1)).timestamp())
+            except Exception:
+                pass
+        if time.time() - ts > CH_MAX_AGE:
+            continue
+        syms = {m.upper() for m in SYM_RE.findall(body)} - SKIP_SYM
+        if not syms:
+            continue
+        bias = ch_bias(body)
+        lv = ch_levels(body)
+        for sym in list(syms)[:4]:
+            out.append({"source": source, "symbol": sym, "bias": bias,
+                        "ts": ts, "link": (link.group(1).strip() if link else ""),
+                        "txt": body[:400], **lv})
+    return out
+
+
+async def fetch_channels(force=False):
+    """خواندن کانال‌های سیگنال و ذخیره جهت هر نماد."""
+    if not force and time.time() - _ch_cache["ts"] < CH_INTERVAL:
+        return
+    conn = db()
+    c = conn.cursor()
+    for ch, name in CH_FEEDS:
+        try:
+            raw = b""
+            for attempt in range(2):
+                s = await get_session()
+                async with s.get(CH_RSS.format(ch=ch),
+                                timeout=aiohttp.ClientTimeout(total=20)) as r:
+                    if r.status == 200:
+                        raw = await r.read()
+                        break
+                await asyncio.sleep(2.0 + attempt * 2)
+            if not raw:
+                continue
+            posts = ch_parse(raw, name)
+            for p in posts:
+                c.execute("SELECT 1 FROM ch_seen WHERE link=?", (p["link"],))
+                if c.fetchone():
+                    continue
+                c.execute("INSERT OR IGNORE INTO ch_seen(link, ts) VALUES(?,?)",
+                          (p["link"], int(time.time())))
+                c.execute("INSERT INTO ch_signals(source, symbol, bias, ts, link, txt,"
+                          " entry, t1, t2, t3, invalid) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                          (p["source"], p["symbol"], p["bias"], p["ts"], p["link"],
+                           p["txt"], p.get("entry"), p.get("t1"), p.get("t2"),
+                           p.get("t3"), p.get("invalid")))
+            await asyncio.sleep(1.2)
+        except Exception as e:
+            print("channel fetch error", ch, e)
+    c.execute("DELETE FROM ch_signals WHERE ts < ?", (int(time.time()) - 7 * 86400,))
+    conn.commit()
+    conn.close()
+    _ch_cache["ts"] = time.time()
+
+
+_ch_cache = {"ts": 0}
+
+
+def channel_consensus(symbol):
+    """جهت‌گیری کانال‌های سیگنال درباره یک نماد."""
+    sym = symbol.upper()
+    conn = db()
+    c = conn.cursor()
+    c.execute("SELECT source, bias, ts, link, txt, entry, t1, t2, t3, invalid "
+              "FROM ch_signals WHERE symbol=? ORDER BY ts DESC LIMIT 12", (sym,))
+    rows = c.fetchall()
+    conn.close()
+    bull = sum(1 for r in rows if r[1] == "BULL")
+    bear = sum(1 for r in rows if r[1] == "BEAR")
+    srcs = sorted({r[0] for r in rows})
+    if bull > bear:
+        bias = "BULL"
+    elif bear > bull:
+        bias = "BEAR"
+    else:
+        bias = "FLAT"
+    lv = {"entry": None, "t1": None, "t2": None, "t3": None, "invalid": None}
+    for r in rows:
+        for i, k in enumerate(("entry", "t1", "t2", "t3", "invalid")):
+            if lv[k] is None and len(r) > 5 + i and r[5 + i]:
+                lv[k] = r[5 + i]
+    return {"bias": bias, "bull": bull, "bear": bear, "n": len(rows),
+            "sources": srcs, "last": rows[0] if rows else None, **lv}
+
+
+def ch_text(ch):
+    if not ch["n"]:
+        return "📡 کانال‌های سیگنال: چیزی درباره این نماد نبود"
+    fa = {"BULL": "صعودی 🟢", "BEAR": "نزولی 🔴", "FLAT": "خنثی 🟡"}[ch["bias"]]
+    out = [f"📡 <b>جمع‌بندی کانال‌های سیگنال</b>: <b>{fa}</b> "
+           f"({ch['bull']} صعودی / {ch['bear']} نزولی از {ch['n']} پست)",
+           f"├ منابع: {html.escape(' ، '.join(ch['sources']))}"]
+    lv = []
+    if ch.get("entry"):
+        lv.append(f"ورود ${fmt_price(ch['entry'])}")
+    tps = [ch.get(k) for k in ("t1", "t2", "t3") if ch.get(k)]
+    if tps:
+        lv.append("تارگت " + " → ".join(f"${fmt_price(v)}" for v in tps))
+    if ch.get("invalid"):
+        lv.append(f"ابطال زیر ${fmt_price(ch['invalid'])}")
+    if lv:
+        out.append("├ سطوح کانال‌ها: " + " | ".join(lv))
+    last = ch.get("last")
+    if last and len(last) > 3 and last[3]:
+        out.append(f"└ <a href=\"{html.escape(last[3])}\">آخرین پست کانال</a>")
+    return "\n".join(out)
+
+
+async def channels_loop(app):
+    await asyncio.sleep(45)
+    while True:
+        try:
+            await fetch_channels()
+        except Exception as e:
+            print("channels loop error:", e)
+        await asyncio.sleep(CH_INTERVAL)
+
+
 # ───────────────────────── اخبار ─────────────────────────
 import xml.etree.ElementTree as ET
 import urllib.parse
@@ -1113,59 +1388,103 @@ def _font(size, bold=False):
     return ImageFont.load_default()
 
 
+def _spark(d, box, vals, color):
+    """خط روند کوچک داخل کادر."""
+    x0, y0, x1, y1 = box
+    if not vals or len(vals) < 2:
+        return
+    vmin, vmax = min(vals), max(vals)
+    rng = (vmax - vmin) or 1
+    n = len(vals)
+    pts = []
+    for i, v in enumerate(vals):
+        x = x0 + (x1 - x0) * i / (n - 1)
+        y = y1 - (y1 - y0) * (v - vmin) / rng
+        pts.append((x, y))
+    d.line(pts, fill=color, width=3, joint="curve")
+    d.ellipse([pts[-1][0] - 4, pts[-1][1] - 4, pts[-1][0] + 4, pts[-1][1] + 4],
+              fill=color)
+
+
 def make_banner(a):
-    W, H = 1000, 560
-    img = Image.new("RGB", (W, H), (11, 15, 22))
+    """بنر فشرده و تمیز ستاپ (۹۰۰×۴۰۰) — بدون فضای خالی."""
+    W, H = 900, 400
+    img = Image.new("RGB", (W, H), (12, 16, 24))
     d = ImageDraw.Draw(img)
 
     for y in range(H):
         t = y / H
         d.line([(0, y), (W, y)],
-               fill=(int(11 + 18 * t), int(15 + 22 * t), int(22 + 30 * t)))
+               fill=(int(12 + 14 * t), int(16 + 18 * t), int(24 + 26 * t)))
 
-    accent = (0, 220, 130) if a["signal"] == "LONG" else (
-        (255, 70, 90) if a["signal"] == "SHORT" else (255, 190, 60))
+    accent = (0, 214, 128) if a["signal"] == "LONG" else (
+        (255, 78, 96) if a["signal"] == "SHORT" else (255, 190, 60))
+    soft = (0, 60, 40) if a["signal"] == "LONG" else (
+        (66, 20, 28) if a["signal"] == "SHORT" else (62, 46, 14))
 
-    d.rounded_rectangle([28, 28, W - 28, H - 28], radius=26,
-                        fill=(20, 26, 36), outline=(46, 58, 78), width=2)
-    d.rounded_rectangle([28, 28, W - 28, 44], radius=10, fill=accent)
+    d.rounded_rectangle([16, 16, W - 16, H - 16], radius=20,
+                        fill=(19, 24, 34), outline=(40, 50, 68), width=2)
+    d.rounded_rectangle([16, 16, 22, H - 16], radius=3, fill=accent)
 
-    f_big, f_med, f_sm, f_xs = _font(52, True), _font(30, True), _font(22), _font(18)
+    f_sym, f_px, f_med, f_sm, f_xs = (_font(38, True), _font(30, True),
+                                      _font(24, True), _font(18), _font(15))
 
-    d.text((64, 74), f"{a['symbol']}/USDT", font=f_big, fill=(240, 244, 250))
-    d.text((64, 140), a["name"][:32], font=f_sm, fill=(140, 152, 172))
+    # ── ردیف بالا: نماد + پیل سیگنال
+    d.text((46, 34), f"{a['symbol']}/USDT", font=f_sym, fill=(238, 243, 250))
+    nw = d.textlength(f"{a['symbol']}/USDT", font=f_sym)
+    d.text((46 + nw + 14, 52), (a.get("name") or "")[:22], font=f_sm,
+           fill=(126, 138, 158))
 
-    label = {"LONG": "LONG  ▲", "SHORT": "SHORT  ▼", "NEUTRAL": "NEUTRAL  •"}[a["signal"]]
+    label = {"LONG": "LONG ▲", "SHORT": "SHORT ▼", "NEUTRAL": "NEUTRAL •"}[a["signal"]]
     tw = d.textlength(label, font=f_med)
-    d.rounded_rectangle([W - 64 - tw - 40, 78, W - 64, 132], radius=14, fill=accent)
-    d.text((W - 64 - tw - 20, 88), label, font=f_med, fill=(10, 14, 20))
+    d.rounded_rectangle([W - 46 - tw - 34, 34, W - 46, 82], radius=12, fill=accent)
+    d.text((W - 46 - tw - 17, 44), label, font=f_med, fill=(9, 13, 19))
 
-    d.line([(64, 190), (W - 64, 190)], fill=(46, 58, 78), width=2)
+    # ── قیمت + تغییر ۲۴ ساعته
+    d.text((46, 96), f"${fmt_price(a['price'])}", font=f_px, fill=(240, 245, 252))
+    pw = d.textlength(f"${fmt_price(a['price'])}", font=f_px)
+    ch_col = (0, 214, 128) if a["ch24"] >= 0 else (255, 78, 96)
+    d.text((46 + pw + 14, 106), f"{a['ch24']:+.2f}% 24h", font=f_sm, fill=ch_col)
 
-    boxes = [("ENTRY", a["entry"], (235, 240, 248)),
-             ("TAKE PROFIT", a["tp"], (0, 220, 130)),
-             ("STOP LOSS", a["sl"], (255, 70, 90))]
-    bw = (W - 128 - 40) // 3
+    # ── اسپارک‌لاین سمت راست
+    closes = a.get("closes") or []
+    if len(closes) >= 2:
+        _spark(d, (W - 250, 96, W - 46, 140), closes, accent)
+
+    d.line([(46, 156), (W - 46, 156)], fill=(40, 50, 68), width=1)
+
+    # ── سه کادر ورود / تارگت / حد ضرر
+    boxes = [("ENTRY", a["entry"], (232, 238, 246)),
+             ("TAKE PROFIT", a["tp"], (0, 214, 128)),
+             ("STOP LOSS", a["sl"], (255, 78, 96))]
+    bw = (W - 92 - 24) // 3
     for i, (t, v, col) in enumerate(boxes):
-        x = 64 + i * (bw + 20)
-        d.rounded_rectangle([x, 215, x + bw, 340], radius=16,
-                            fill=(28, 36, 50), outline=(46, 58, 78), width=2)
-        d.text((x + 20, 232), t, font=f_xs, fill=(140, 152, 172))
-        d.text((x + 20, 268), f"${fmt_price(v)}", font=f_med, fill=col)
+        x = 46 + i * (bw + 12)
+        d.rounded_rectangle([x, 174, x + bw, 250], radius=14,
+                            fill=(26, 33, 46), outline=(40, 50, 68), width=1)
+        d.text((x + 16, 188), t, font=f_xs, fill=(126, 138, 158))
+        d.text((x + 16, 210), f"${fmt_price(v)}", font=f_med, fill=col)
 
+    # ── نوار آمار پایین
     rsi_txt = f"{a['rsi']:.1f}" if a["rsi"] is not None else "n/a"
-    d.text((64, 370), f"RSI(14): {rsi_txt}", font=f_sm, fill=(200, 208, 220))
-    d.text((64, 404),
-           f"24h: {a['ch24']:+.2f}%   7d: {a['ch7']:+.2f}%   ROI target: {a['roi']:+.1f}%",
-           font=f_sm, fill=(200, 208, 220))
-    d.text((64, 438),
-           f"Support: ${fmt_price(a['support'])}   Resistance: ${fmt_price(a['resistance'])}",
-           font=f_sm, fill=(140, 152, 172))
+    stats = [("RSI", rsi_txt), ("7d", f"{a['ch7']:+.2f}%"),
+             ("ROI", f"{a['roi']:+.1f}%"),
+             ("SUP", f"${fmt_price(a['support'])}"),
+             ("RES", f"${fmt_price(a['resistance'])}")]
+    sw = (W - 92) // len(stats)
+    for i, (k, v) in enumerate(stats):
+        x = 46 + i * sw
+        d.text((x, 272), k, font=f_xs, fill=(110, 122, 142))
+        d.text((x, 292), v, font=f_sm, fill=(206, 214, 226))
 
-    d.line([(64, 478), (W - 64, 478)], fill=(46, 58, 78), width=2)
-    d.text((64, 496),
-           f"GapCrypto Radar  •  {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}  •  data: CoinGecko",
-           font=f_xs, fill=(110, 122, 142))
+    d.line([(46, 336), (W - 46, 336)], fill=(40, 50, 68), width=1)
+    d.text((46, 350),
+           f"GapCrypto Radar  •  {time.strftime('%H:%M', time.gmtime(time.time() + IR_TZ_OFFSET))} Tehran  •  CoinGecko",
+           font=f_xs, fill=(104, 116, 136))
+    lev = a.get("lev_mult") or 1.0
+    if a["signal"] in ("LONG", "SHORT"):
+        d.text((W - 46 - d.textlength(f"lev x{lev:g}", font=f_xs), 350),
+               f"lev x{lev:g}", font=f_xs, fill=(104, 116, 136))
 
     buf = io.BytesIO()
     img.save(buf, "PNG")
@@ -1194,7 +1513,8 @@ def analysis_text(a, count):
         f"├ 🛡 حمایت: <code>${fmt_price(a['support'])}</code>\n"
         f"└ 🚧 مقاومت: <code>${fmt_price(a['resistance'])}</code>\n\n"
         f"🧠 <b>دلایل</b>\n{reasons}\n\n"
-        f"📊 RSI: <b>{rsi_txt}</b> | 24h: <b>{a['ch24']:+.2f}%</b> | 7d: <b>{a['ch7']:+.2f}%</b>"
+        f"📊 RSI: <b>{rsi_txt}</b> | 24h: <b>{a['ch24']:+.2f}%</b> | 7d: <b>{a['ch7']:+.2f}%</b>\n"
+        + (ch_text(a["ch"]) if a.get("ch") else "")
         + plan_text(a) +
         "\n\n⚖️ <i>تحلیل خودکار است و توصیه سرمایه‌گذاری نیست.</i>"
     )
@@ -1210,6 +1530,9 @@ def main_menu():
          InlineKeyboardButton("🗓 خلاصه روزانه", callback_data="btn_digest")],
         [InlineKeyboardButton("⚡ رادار لحظه‌ای", callback_data="btn_rt"),
          InlineKeyboardButton("🧪 عملکرد ربات", callback_data="btn_eval")],
+        [InlineKeyboardButton("🧭 رصد جهت بازار", callback_data="btn_track"),
+         InlineKeyboardButton("🐋 ردیاب نهنگ", callback_data="btn_whale")],
+        [InlineKeyboardButton("🎯 ارز پیشنهادی امروز", callback_data="btn_pick")],
         [InlineKeyboardButton("⚙️ وضعیت ربات", callback_data="btn_status")],
     ])
 
@@ -1225,6 +1548,70 @@ def rt_btn(on):
                               callback_data="btn_rt_toggle")],
         [InlineKeyboardButton("🔙 بازگشت به منو", callback_data="btn_back")],
     ])
+
+
+def sub_on(uid, kind):
+    conn = db()
+    c = conn.cursor()
+    c.execute("SELECT enabled FROM alert_subs WHERE user_id=? AND kind=?", (uid, kind))
+    row = c.fetchone()
+    conn.close()
+    return bool(row[0]) if row else False
+
+
+def sub_toggle(uid, kind):
+    val = 0 if sub_on(uid, kind) else 1
+    conn = db()
+    conn.execute("INSERT INTO alert_subs(user_id, kind, enabled) VALUES(?,?,?) "
+                 "ON CONFLICT(user_id, kind) DO UPDATE SET enabled=excluded.enabled",
+                 (uid, kind, val))
+    conn.commit()
+    conn.close()
+    return val
+
+
+def track_btn(uid):
+    on = sub_on(uid, "track")
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔕 خاموش کردن هشدار جهت" if on else "✅ روشن کردن هشدار جهت",
+                              callback_data="btn_track_toggle")],
+        [InlineKeyboardButton("🔙 بازگشت به منو", callback_data="btn_back")],
+    ])
+
+
+def whale_btn(uid):
+    on = sub_on(uid, "whale")
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔕 خاموش کردن هشدار نهنگ" if on else "✅ روشن کردن هشدار نهنگ",
+                              callback_data="btn_whale_toggle")],
+        [InlineKeyboardButton("🔙 بازگشت به منو", callback_data="btn_back")],
+    ])
+
+
+def whale_text(uid):
+    conn = db()
+    c = conn.cursor()
+    c.execute("SELECT symbol, side, ts, usd, price FROM whale_alerts "
+              "ORDER BY ts DESC LIMIT 8")
+    rows = c.fetchall()
+    conn.close()
+    on = sub_on(uid, "whale")
+    head = ("╭── 🐋 <b>ردیاب نهنگ</b> ──╮\n"
+            f"│ وضعیت تو: <b>{'روشن ✅' if on else 'خاموش 🔕'}</b>\n"
+            f"│ آستانه: <b>${WHALE_MIN_USD:,.0f}</b> (نهنگ بزرگ ${WHALE_MEGA_USD:,.0f})\n"
+            "│ منبع: معاملات واقعی MEXC / Gate\n"
+            "╰──────────────────────╯\n")
+    if not rows:
+        return head + ("\nهنوز معامله بزرگی ثبت نشده.\n"
+                       "با دکمه پایین روشنش کن تا اولین حرکت نهنگ رو بگیری.")
+    lines = []
+    for sym, side, ts, usd, price in rows:
+        icon = "🐋" if usd >= WHALE_MEGA_USD else "🐳"
+        side_fa = "خرید 🟢" if side == "buy" else "فروش 🔴"
+        t = time.strftime("%H:%M", time.gmtime(ts + IR_TZ_OFFSET))
+        lines.append(f"├ {icon} <b>{sym}</b> — {side_fa} — <b>${usd:,.0f}</b>\n"
+                     f"│   💰 <code>${fmt_price(price)}</code> | 🕒 {t} تهران")
+    return head + "\n" + "\n".join(lines)
 
 
 # ───────────────────────── هندلرها ─────────────────────────
@@ -1244,8 +1631,10 @@ START_TEXT = (
         "├ 🧮 ماشین‌حساب ریسک و حجم پوزیشن\n"
         "├ 🅰️🅱️ پلن جدا اسپات و فیوچرز هر پیشنهاد\n"
         "├ 🧪 ارزیابی خودکار دقت پیش‌بینی‌ها\n"
+        "├ 🧭 رصد جهت و مومنتوم نمادهای پیشنهادی\n"
+        "├ 🐋 ردیاب معاملات بزرگ نهنگ‌ها\n"
         "└ ⭐ واچ‌لیست + هشدار خودکار پس‌زمینه\n\n"
-        "دستورها: <code>/add BTC</code> ، <code>/list</code> ، <code>/rt on</code> ، <code>/news</code> ، <code>/digest</code> ، <code>/calc</code> ، <code>/eval</code> ، <code>/help</code>\n"
+        "دستورها: <code>/add BTC</code> ، <code>/list</code> ، <code>/rt on</code> ، <code>/news</code> ، <code>/digest</code> ، <code>/calc</code> ، <code>/eval</code> ، <code>/pick</code> ، <code>/track</code> ، <code>/whale</code> ، <code>/help</code>\n"
         "یا فقط نماد رو بفرست (مثل <code>ETH</code> یا «بیت کوین»)."
 )
 
@@ -1441,6 +1830,48 @@ async def action(data, msg, uid, context, edit=True):
         await send(eval_text(), parse_mode="HTML", reply_markup=back_btn())
         return
 
+    if data == "btn_pick":
+        await send("🎯 دارم بازار رو غربال می‌کنم و بهترین ستاپ فعلی رو انتخاب می‌کنم...")
+        res = await pick_best()
+        if not res:
+            return await send(
+                "❌ الان ستاپ باکیفیتی پیدا نشد. بازار خنثی است؛ بهتره دست نگه داری.",
+                parse_mode="HTML", reply_markup=back_btn())
+        a, why = res
+        await send(pick_text(a, why), parse_mode="HTML", reply_markup=back_btn())
+        try:
+            await msg.reply_photo(photo=make_banner(a),
+                                  caption=f"🎯 ارز پیشنهادی: {a['symbol']}/USDT")
+        except Exception as e:
+            print("pick banner error:", e)
+        return
+
+    if data == "btn_track":
+        await send(track_text(), parse_mode="HTML", reply_markup=track_btn(uid))
+        return
+
+    if data == "btn_track_toggle":
+        val = sub_toggle(uid, "track")
+        await send(
+            f"🧭 هشدار تغییر جهت {'روشن ✅' if val else 'خاموش 🔕'} شد."
+            + ("\nهر بار جهت بازار یک نماد رصدشده عوض بشه، در لحظه خبر می‌دم."
+               if val else ""),
+            parse_mode="HTML", reply_markup=track_btn(uid))
+        return
+
+    if data == "btn_whale":
+        await send(whale_text(uid), parse_mode="HTML", reply_markup=whale_btn(uid))
+        return
+
+    if data == "btn_whale_toggle":
+        val = sub_toggle(uid, "whale")
+        await send(
+            f"🐋 هشدار نهنگ {'روشن ✅' if val else 'خاموش 🔕'} شد."
+            + (f"\nهر معامله بزرگ‌تر از <b>${WHALE_MIN_USD:,.0f}</b> روی نمادهای رادار "
+               "در لحظه گزارش می‌شه." if val else ""),
+            parse_mode="HTML", reply_markup=whale_btn(uid))
+        return
+
     if data == "btn_status":
         conn = db()
         c = conn.cursor()
@@ -1564,6 +1995,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return await msg.edit_text(
             f"❌ نماد <b>{sym}</b> پیدا نشد یا دیتاش در دسترس نیست.", parse_mode="HTML")
 
+    track_add(a["symbol"], a["price"])
     prev = last_analysis(a["symbol"])
     if prev is None or prev[1] != a["signal"]:
         save_analysis(a["symbol"], a["price"], a["signal"], a["rsi"])
@@ -1579,6 +2011,111 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "📊 نماد دیگه‌ای می‌خوای؟ فقط بفرستش. یا از منوی زیر انتخاب کن.",
         reply_markup=main_menu())
+
+
+# ─────────────────── ارز پیشنهادی (بهترین ستاپ فعلی) ───────────────────
+PICK_POOL = 14          # چند نماد از بازار غربال می‌شود
+PICK_MIN_SCORE = 2      # حداقل قدرت سیگنال
+
+
+async def pick_best():
+    """از میان نمادهای نقدشونده بازار، بهترین ستاپ هم‌جهت با تایم‌فریم‌ها را برمی‌گرداند."""
+    markets = await get_markets(force=True)
+    if not markets:
+        return None
+    pool = []
+    for c in markets:
+        try:
+            vol = float(c.get("total_volume") or 0)
+            ch = float(c.get("price_change_percentage_24h") or 0)
+        except Exception:
+            continue
+        if vol < 20_000_000 or is_stable(c):
+            continue
+        pool.append((vol, c))
+    pool.sort(key=lambda x: -x[0])
+    cands = [c for _, c in pool[:PICK_POOL * 2]]
+    # اولویت به نمادهایی که کانال‌های سیگنال هم درباره‌شان حرف زده‌اند
+    scored = []
+    for c in cands:
+        sym = (c.get("symbol") or "").upper()
+        if not sym:
+            continue
+        ch = channel_consensus(sym)
+        scored.append((abs(ch["bull"] - ch["bear"]), c))
+    scored.sort(key=lambda x: -x[0])
+    cands = [c for _, c in scored][:PICK_POOL]
+
+    best, best_why = None, ""
+    for c in cands:
+        sym = (c.get("symbol") or "").upper()
+        try:
+            a = await analyze_symbol(sym)
+        except Exception as e:
+            print("pick analyze error", sym, e)
+            continue
+        if not a or a["signal"] == "NEUTRAL":
+            continue
+        if abs(a["score"]) < PICK_MIN_SCORE:
+            continue
+        mtf = a.get("mtf") or {}
+        if mtf.get("against", 0) > 0:
+            continue
+        if a.get("regime_notes"):
+            pass
+        # امتیاز نهایی: قدرت سیگنال + هم‌جهتی تایم‌فریم + هم‌جهتی کانال‌ها + نقدشوندگی
+        q = abs(a["score"]) * 2 + mtf.get("agree", 0) * 2
+        ch = a.get("ch") or {}
+        if (a["signal"] == "LONG" and ch.get("bias") == "BULL") or \
+           (a["signal"] == "SHORT" and ch.get("bias") == "BEAR"):
+            q += 2
+        if a["signal"] == "LONG" and a["ch24"] > 0:
+            q += 1
+        if a["signal"] == "SHORT" and a["ch24"] < 0:
+            q += 1
+        if q > (best["_q"] if best else 0):
+            a["_q"] = q
+            best = a
+            best_why = (f"قدرت سیگنال {abs(a['score'])} | هم‌جهتی تایم‌فریم {mtf.get('agree', 0)} از ۲"
+                        + (" | تأیید کانال‌های سیگنال" if ch.get("n") else ""))
+        await asyncio.sleep(0.4)
+    if not best:
+        return None
+    return best, best_why
+
+
+def pick_text(a, why):
+    head = ("🟢 <b>پیشنهاد خرید (LONG)</b>" if a["signal"] == "LONG"
+            else "🔴 <b>پیشنهاد فروش (SHORT)</b>")
+    return (
+        "╭── 🎯 <b>ارز پیشنهادی ربات</b> ──╮\n"
+        f"│ {head}\n"
+        f"│ نماد: <b>{a['symbol']}/USDT</b> ({html.escape(a.get('name') or '')})\n"
+        f"│ قیمت: <b>${fmt_price(a['price'])}</b>\n"
+        f"│ ۲۴ساعته: <b>{a['ch24']:+.2f}%</b> | ۷روزه: <b>{a['ch7']:+.2f}%</b>\n"
+        f"│ RSI: <b>{a['rsi']:.1f}</b>\n"
+        f"│ دلیل انتخاب: {html.escape(why)}\n"
+        "╰──────────────────────╯\n\n"
+        + analysis_text(a, count_analysis(a["symbol"]))
+        + "\n\n⚠️ این پیشنهاد تحلیل خودکار ربات است، نه توصیه سرمایه‌گذاری. "
+          "حجم پوزیشن و حدضرر را رعایت کن."
+    )
+
+
+async def pick_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = await update.message.reply_text("🎯 دارم بازار رو غربال می‌کنم...")
+    res = await pick_best()
+    if not res:
+        return await msg.edit_text(
+            "❌ الان ستاپ باکیفیتی پیدا نشد. بازار خنثی است؛ بهتره دست نگه داری.",
+            parse_mode="HTML")
+    a, why = res
+    await msg.edit_text(pick_text(a, why), parse_mode="HTML")
+    try:
+        await update.message.reply_photo(photo=make_banner(a),
+                                         caption=f"🎯 ارز پیشنهادی: {a['symbol']}/USDT")
+    except Exception as e:
+        print("pick banner error:", e)
 
 
 # ───────────────────────── رادار لحظه‌ای ─────────────────────────
@@ -1729,6 +2266,254 @@ async def rt_loop(app):
         await asyncio.sleep(RT_INTERVAL)
 
 
+# ───────────────────────── رصد جهت و مومنتوم ─────────────────────────
+def track_add(sym, price):
+    """ثبت نماد در لیست رصد (هر نمادی که ربات تحلیل/پیشنهاد می‌دهد)."""
+    if not sym or not price:
+        return
+    now = int(time.time())
+    conn = db()
+    c = conn.cursor()
+    c.execute("SELECT symbol FROM tracked WHERE symbol=?", (sym,))
+    if c.fetchone():
+        c.execute("UPDATE tracked SET last_price=?, last_ts=? WHERE symbol=?",
+                  (float(price), now, sym))
+    else:
+        c.execute("INSERT INTO tracked(symbol, ts, first_price, last_price, last_ts, dir) "
+                  "VALUES(?,?,?,?,?,?)", (sym, now, float(price), float(price), now, "FLAT"))
+    c.execute("DELETE FROM tracked WHERE last_ts < ?", (now - TRACK_EXPIRE,))
+    conn.commit()
+    conn.close()
+
+
+def tracked_symbols(limit=TRACK_MAX):
+    conn = db()
+    c = conn.cursor()
+    c.execute("SELECT symbol FROM tracked ORDER BY last_ts DESC LIMIT ?", (limit,))
+    rows = [r[0] for r in c.fetchall()]
+    conn.close()
+    return rows
+
+
+def track_dir(chg15, chg60):
+    if chg15 >= TRACK_MOVE and chg60 >= TRACK_MOVE:
+        return "UP"
+    if chg15 <= -TRACK_MOVE and chg60 <= -TRACK_MOVE:
+        return "DOWN"
+    return "FLAT"
+
+
+TRACK_FA = {"UP": ("🟢", "صعودی"), "DOWN": ("🔴", "نزولی"), "FLAT": ("🟡", "خنثی")}
+
+
+def track_save(sym, price, chg15, chg60, d):
+    now = int(time.time())
+    conn = db()
+    c = conn.cursor()
+    c.execute("INSERT INTO track_snap(symbol, ts, price, chg15, chg60, dir) "
+              "VALUES(?,?,?,?,?,?)", (sym, now, price, chg15, chg60, d))
+    c.execute("UPDATE tracked SET last_price=?, last_ts=?, dir=? WHERE symbol=?",
+              (price, now, d, sym))
+    c.execute("DELETE FROM track_snap WHERE ts < ?", (now - 3 * 86400,))
+    conn.commit()
+    conn.close()
+
+
+def track_prev_dir(sym):
+    conn = db()
+    c = conn.cursor()
+    c.execute("SELECT dir FROM tracked WHERE symbol=?", (sym,))
+    row = c.fetchone()
+    conn.close()
+    return row[0] if row else "FLAT"
+
+
+async def track_scan(app):
+    """جهت و مومنتوم نمادهای رصدشده را از کندل‌های ۱ دقیقه‌ای حساب می‌کند."""
+    syms = tracked_symbols()
+    if not syms:
+        return
+    conn = db()
+    c = conn.cursor()
+    c.execute("SELECT user_id FROM alert_subs WHERE kind='track' AND enabled=1")
+    subs = [r[0] for r in c.fetchall()]
+    conn.close()
+
+    for sym in syms:
+        try:
+            rows = await rt_klines(sym)
+            if not rows or len(rows) < 16:
+                continue
+            closes = [r[4] for r in rows]
+            price = closes[-1]
+            p15 = closes[-16] if len(closes) >= 16 else closes[0]
+            p60 = closes[-61] if len(closes) >= 61 else closes[0]
+            chg15 = (price / p15 - 1) * 100 if p15 else 0.0
+            chg60 = (price / p60 - 1) * 100 if p60 else 0.0
+            d = track_dir(chg15, chg60)
+            prev = track_prev_dir(sym)
+            track_save(sym, price, chg15, chg60, d)
+
+            if d != prev and d != "FLAT" and subs:
+                icon, fa = TRACK_FA[d]
+                txt = (
+                    f"{icon} <b>تغییر جهت بازار: {sym}/USDT</b>\n"
+                    f"├ 💰 قیمت: <code>${fmt_price(price)}</code>\n"
+                    f"├ ⏱ ۱۵ دقیقه: <b>{chg15:+.2f}%</b>\n"
+                    f"├ 🕐 ۱ ساعت: <b>{chg60:+.2f}%</b>\n"
+                    f"├ 🧭 جهت جدید: <b>{fa}</b> (قبلاً: {TRACK_FA.get(prev, ('', 'خنثی'))[1]})\n"
+                    f"└ 🕒 {time.strftime('%H:%M:%S', time.gmtime(time.time() + IR_TZ_OFFSET))} تهران"
+                )
+                for uid in subs:
+                    try:
+                        await app.bot.send_message(uid, txt, parse_mode="HTML")
+                    except Exception as e:
+                        print("track send error", uid, e)
+            await asyncio.sleep(0.3)
+        except Exception as e:
+            print("track scan error", sym, e)
+
+
+async def track_loop(app):
+    await asyncio.sleep(60)
+    while True:
+        try:
+            await track_scan(app)
+        except Exception as e:
+            print("track loop error:", e)
+        await asyncio.sleep(TRACK_INTERVAL)
+
+
+def track_text():
+    conn = db()
+    c = conn.cursor()
+    c.execute("SELECT symbol, last_price, dir, last_ts FROM tracked "
+              "ORDER BY last_ts DESC LIMIT 15")
+    rows = c.fetchall()
+    lines = []
+    for sym, price, d, ts in rows:
+        c.execute("SELECT chg15, chg60 FROM track_snap WHERE symbol=? "
+                  "ORDER BY ts DESC LIMIT 1", (sym,))
+        sn = c.fetchone()
+        ch15, ch60 = (sn[0], sn[1]) if sn else (0.0, 0.0)
+        icon, fa = TRACK_FA.get(d or "FLAT", ("🟡", "خنثی"))
+        lines.append(
+            f"├ {icon} <b>{sym}</b> — {fa}\n"
+            f"│   💰 <code>${fmt_price(price)}</code> | ۱۵m: <b>{ch15:+.2f}%</b> | ۱h: <b>{ch60:+.2f}%</b>")
+    conn.close()
+    if not lines:
+        return ("╭── 🧭 <b>رصد جهت بازار</b> ──╮\n"
+                "│ هنوز نمادی رصد نشده.\n"
+                "│ کافیه یک نماد رو تحلیل کنی تا خودکار اضافه بشه.\n"
+                "╰──────────────────────╯")
+    return ("╭── 🧭 <b>رصد جهت بازار</b> ──╮\n"
+            "│ نمادهایی که ربات تحلیل/پیشنهاد داده\n"
+            "╰──────────────────────╯\n" + "\n".join(lines) +
+            "\n\n🔔 هشدار تغییر جهت: <code>/track on</code>")
+
+
+# ───────────────────────── ردیاب نهنگ ─────────────────────────
+async def whale_trades(sym):
+    """معاملات اخیر (قیمت، حجم، سمت) از MEXC یا Gate."""
+    for url, src in WHALE_BASES:
+        try:
+            data = await api_get(url.format(s=sym), base="", raw=True)
+            out = []
+            if src == "mexc" and isinstance(data, list):
+                for t in data:
+                    out.append((float(t["price"]), float(t["qty"]),
+                                "buy" if t.get("isBuyerMaker") is False else "sell",
+                                int(t.get("time", 0)) // 1000))
+            elif src == "gate" and isinstance(data, list):
+                for t in data:
+                    out.append((float(t["price"]), float(t["amount"]),
+                                "buy" if str(t.get("side", "")).lower() == "buy" else "sell",
+                                int(t.get("create_time", 0))))
+            if out:
+                return out
+        except Exception as e:
+            print("whale trades error", src, sym, e)
+    return []
+
+
+def whale_seen(sym, side, ts, usd):
+    conn = db()
+    c = conn.cursor()
+    c.execute("SELECT ts FROM whale_alerts WHERE symbol=? AND side=? ORDER BY ts DESC LIMIT 1",
+              (sym, side))
+    row = c.fetchone()
+    conn.close()
+    if row and time.time() - row[0] < WHALE_COOLDOWN:
+        return True
+    return False
+
+
+def whale_mark(sym, side, usd, price, qty):
+    conn = db()
+    conn.execute("INSERT INTO whale_alerts(symbol, side, ts, usd, price, qty) VALUES(?,?,?,?,?,?)",
+                 (sym, side, int(time.time()), usd, price, qty))
+    conn.execute("DELETE FROM whale_alerts WHERE ts < ?", (int(time.time()) - 7 * 86400,))
+    conn.commit()
+    conn.close()
+
+
+async def whale_scan(app):
+    conn = db()
+    c = conn.cursor()
+    c.execute("SELECT user_id FROM alert_subs WHERE kind='whale' AND enabled=1")
+    subs = [r[0] for r in c.fetchall()]
+    conn.close()
+    if not subs:
+        return
+    sent = 0
+    for sym in rt_symbols():
+        if sent >= WHALE_MAX_ALERTS:
+            break
+        try:
+            trades = await whale_trades(sym)
+            if not trades:
+                continue
+            big = [(p, q, sd, ts) for (p, q, sd, ts) in trades if p * q >= WHALE_MIN_USD]
+            if not big:
+                continue
+            big.sort(key=lambda x: x[0] * x[1], reverse=True)
+            p, q, sd, ts = big[0]
+            usd = p * q
+            if whale_seen(sym, sd, ts, usd):
+                continue
+            whale_mark(sym, sd, usd, p, q)
+            icon = "🐋" if usd >= WHALE_MEGA_USD else "🐳"
+            side_fa = "خرید" if sd == "buy" else "فروش"
+            arrow = "🟢" if sd == "buy" else "🔴"
+            txt = (
+                f"{icon} <b>حرکت نهنگ: {sym}/USDT</b>\n"
+                f"├ {arrow} سمت: <b>{side_fa}</b>\n"
+                f"├ 💵 ارزش: <b>${usd:,.0f}</b>\n"
+                f"├ 📦 حجم: <b>{q:,.4f}</b> واحد\n"
+                f"├ 💰 قیمت: <code>${fmt_price(p)}</code>\n"
+                f"└ 🕒 {time.strftime('%H:%M:%S', time.gmtime(time.time() + IR_TZ_OFFSET))} تهران"
+            )
+            for uid in subs:
+                try:
+                    await app.bot.send_message(uid, txt, parse_mode="HTML")
+                except Exception as e:
+                    print("whale send error", uid, e)
+            sent += 1
+            await asyncio.sleep(0.4)
+        except Exception as e:
+            print("whale scan error", sym, e)
+
+
+async def whale_loop(app):
+    await asyncio.sleep(90)
+    while True:
+        try:
+            await whale_scan(app)
+        except Exception as e:
+            print("whale loop error:", e)
+        await asyncio.sleep(WHALE_INTERVAL)
+
+
 # ───────────────────────── اسکنر پس‌زمینه ─────────────────────────
 async def scan_watchlists(app):
     conn = db()
@@ -1743,6 +2528,7 @@ async def scan_watchlists(app):
             if not a:
                 continue
 
+            track_add(a["symbol"], a["price"])
             prev = last_analysis(a["symbol"])
             changed = (prev is None) or (prev[1] != a["signal"])
             if changed:
@@ -1803,6 +2589,9 @@ async def post_init(app):
     asyncio.create_task(news_loop(app))
     asyncio.create_task(digest_loop(app))
     asyncio.create_task(eval_loop(app))
+    asyncio.create_task(track_loop(app))
+    asyncio.create_task(whale_loop(app))
+    asyncio.create_task(channels_loop(app))
 
 
 async def rt_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1881,6 +2670,40 @@ async def eval_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await msg.edit_text(eval_text(), parse_mode="HTML")
 
 
+async def track_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    arg = (context.args[0].lower() if context.args else "")
+    if arg in ("on", "روشن", "off", "خاموش"):
+        val = 0 if arg in ("off", "خاموش") else 1
+        conn = db()
+        conn.execute("INSERT INTO alert_subs(user_id, kind, enabled) VALUES(?,?,?) "
+                     "ON CONFLICT(user_id, kind) DO UPDATE SET enabled=excluded.enabled",
+                     (uid, "track", val))
+        conn.commit()
+        conn.close()
+        return await update.message.reply_text(
+            f"🧭 هشدار تغییر جهت {'روشن ✅' if val else 'خاموش 🔕'} شد.", parse_mode="HTML")
+    await update.message.reply_text(track_text(), parse_mode="HTML",
+                                    reply_markup=track_btn(uid))
+
+
+async def whale_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    arg = (context.args[0].lower() if context.args else "")
+    if arg in ("on", "روشن", "off", "خاموش"):
+        val = 0 if arg in ("off", "خاموش") else 1
+        conn = db()
+        conn.execute("INSERT INTO alert_subs(user_id, kind, enabled) VALUES(?,?,?) "
+                     "ON CONFLICT(user_id, kind) DO UPDATE SET enabled=excluded.enabled",
+                     (uid, "whale", val))
+        conn.commit()
+        conn.close()
+        return await update.message.reply_text(
+            f"🐋 هشدار نهنگ {'روشن ✅' if val else 'خاموش 🔕'} شد.", parse_mode="HTML")
+    await update.message.reply_text(whale_text(uid), parse_mode="HTML",
+                                    reply_markup=whale_btn(uid))
+
+
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "╭── 📖 <b>راهنمای ربات</b> ──╮\n"
@@ -1894,6 +2717,9 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "│ <code>/digest on | off</code> ارسال خودکار ۹ صبح تهران\n"
         "│ <code>/calc ورود حدضرر سرمایه ریسک٪</code> حجم پوزیشن\n"
         "│ <code>/eval</code> عملکرد ربات و دقت پیش‌بینی‌ها\n"
+        "│ <code>/pick</code> ارز پیشنهادی ربات در همین لحظه\n"
+        "│ <code>/track on | off</code> رصد جهت بازار نمادهای پیشنهادی\n"
+        "│ <code>/whale on | off</code> هشدار معاملات بزرگ نهنگ‌ها\n"
         "│ <code>/status</code> وضعیت ربات\n"
         "╰──────────────────────╯\n\n"
         "کافیست نماد را بفرستی (مثل <code>BTC</code>) تا تحلیل کامل بگیری.",
@@ -1956,6 +2782,9 @@ def main():
     app.add_handler(CommandHandler("calc", calc_command))
     app.add_handler(CommandHandler("digest", digest_command))
     app.add_handler(CommandHandler("eval", eval_command))
+    app.add_handler(CommandHandler("pick", pick_command))
+    app.add_handler(CommandHandler("track", track_command))
+    app.add_handler(CommandHandler("whale", whale_command))
     app.add_handler(CommandHandler(list(OLD_COMMANDS), old_command))
     app.add_handler(CallbackQueryHandler(button_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
