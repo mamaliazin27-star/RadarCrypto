@@ -59,7 +59,7 @@ API = "https://api.coingecko.com/api/v3"
 
 # ── رصد جهت بازار روی نمادهای پیشنهادی ربات ──
 TRACK_INTERVAL = 180     # هر ۳ دقیقه جهت/مومنتوم نمادهای رصدشده چک می‌شه
-TRACK_MAX = 30           # حداکثر نماد رصدشده
+TRACK_MAX = 12           # حداکثر نماد رصدشده (کمتر = اسکن سریع‌تر)
 TRACK_EXPIRE = 7 * 86400 # نماد بعد از ۷ روز بی‌استفاده از رصد خارج می‌شه
 TRACK_MOVE = 0.35        # آستانه تشخیص جهت (درصد)
 
@@ -247,22 +247,23 @@ _ohlc_cache = {}            # (coin_id, days) -> (ts, data)
 
 async def api_get(url, params=None, base=API, raw=False):
     last_err = None
-    for attempt in range(4):
+    for attempt in range(2):
         try:
-            gap = time.time() - _api_last["ts"]
-            if gap < API_MIN_GAP:
-                await asyncio.sleep(API_MIN_GAP - gap)
-            _api_last["ts"] = time.time()
+            if base == API:                      # گیت ضد 429 فقط برای CoinGecko
+                gap = time.time() - _api_last["ts"]
+                if gap < API_MIN_GAP:
+                    await asyncio.sleep(API_MIN_GAP - gap)
+                _api_last["ts"] = time.time()
             s = await get_session()
             async with s.get(base + url, params=params) as r:
                 if r.status == 429:
-                    await asyncio.sleep(8 * (attempt + 1))
+                    await asyncio.sleep(3 * (attempt + 1))
                     continue
                 r.raise_for_status()
                 return await r.json()
         except Exception as e:
             last_err = e
-            await asyncio.sleep(2 * (attempt + 1))
+            await asyncio.sleep(1.5 * (attempt + 1))
     print("API error:", url, last_err)
     return None
 
@@ -2160,7 +2161,7 @@ async def rt_klines(sym):
     s = await get_session()
     for url, src in RT_BASES:
         try:
-            async with s.get(url.format(s=sym), timeout=aiohttp.ClientTimeout(total=10)) as r:
+            async with s.get(url.format(s=sym), timeout=aiohttp.ClientTimeout(total=4)) as r:
                 if r.status != 200:
                     continue
                 j = await r.json(content_type=None)
@@ -2287,7 +2288,7 @@ async def rt_scan(app):
                     except Exception as e:
                         print("rt send error", uid, e)
                 await asyncio.sleep(0.4)
-            await asyncio.sleep(0.3)
+            await asyncio.sleep(0.05)
         except Exception as e:
             print("rt scan error", sym, e)
 
@@ -2405,9 +2406,12 @@ async def track_scan(app):
                         await app.bot.send_message(uid, txt, parse_mode="HTML")
                     except Exception as e:
                         print("track send error", uid, e)
-            await asyncio.sleep(0.3)
+            await asyncio.sleep(0.05)
         except Exception as e:
             print("track scan error", sym, e)
+
+
+_track_last = {"ts": 0.0}
 
 
 async def track_loop(app):
@@ -2415,9 +2419,11 @@ async def track_loop(app):
     while True:
         try:
             await track_scan(app)
+            _track_last["ts"] = time.time()
         except Exception as e:
             print("track loop error:", e)
-        await asyncio.sleep(TRACK_INTERVAL)
+        wait = TRACK_INTERVAL - (time.time() - _track_last["ts"])
+        await asyncio.sleep(max(5.0, wait))
 
 
 def track_text():
@@ -2860,7 +2866,7 @@ def main():
     app.add_handler(CallbackQueryHandler(button_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     print("Bot is running...")
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
+    app.run_polling(allowed_updates=Update.ALL_TYPES, concurrent_updates=True)
 
 
 if __name__ == "__main__":
