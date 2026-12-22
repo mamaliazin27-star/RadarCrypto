@@ -986,6 +986,23 @@ def ch_levels(body):
     inv = _nums(seg("invalid", ["entry", "target"]), 1)
     if inv:
         lv["invalid"] = inv[0]
+
+    # اعتبارسنجی: بدون ورود معتبر، تارگت‌ها بی‌معنا هستند
+    e = lv["entry"]
+    if e:
+        for k in ("t1", "t2", "t3"):
+            v = lv[k]
+            if v and not (0.2 * e <= v <= 10 * e):
+                lv[k] = None
+        if lv["invalid"] and not (0.2 * e <= lv["invalid"] <= 2 * e):
+            lv["invalid"] = None
+        # ترتیب صعودی/نزولی تارگت‌ها باید با جهت ستاپ بخواند
+        tps = [lv[k] for k in ("t1", "t2", "t3") if lv[k]]
+        if len(tps) >= 2 and not (tps == sorted(tps) or tps == sorted(tps, reverse=True)):
+            lv["t1"] = lv["t2"] = lv["t3"] = None
+    else:
+        lv["t1"] = lv["t2"] = lv["t3"] = None
+        lv["invalid"] = None
     return lv
 
 
@@ -1879,13 +1896,32 @@ async def action(data, msg, uid, context, edit=True):
         n_hist = c.fetchone()[0]
         c.execute("SELECT COUNT(*) FROM watchlist")
         n_wl = c.fetchone()[0]
+        c.execute("SELECT COUNT(*), MAX(ts) FROM ch_signals")
+        n_ch, ch_ts = c.fetchone()
+        c.execute("SELECT COUNT(*) FROM predictions WHERE closed=0")
+        n_open = c.fetchone()[0]
         conn.close()
+        uid = update.effective_user.id
+        ch_when = (datetime.fromtimestamp(ch_ts + IR_TZ_OFFSET * 3600,
+                                          timezone.utc).strftime("%H:%M")
+                   if ch_ts else "—")
+        on = lambda b: "روشن ✅" if b else "خاموش 🔕"
         await send(
             "╭── ⚙️ <b>وضعیت ربات</b> ──╮\n"
             f"│ 💾 کل تحلیل‌های ذخیره‌شده: <b>{n_hist}</b>\n"
             f"│ ⭐ کل واچ‌لیست‌ها: <b>{n_wl}</b>\n"
+            f"│ 🧪 پیش‌بینی‌های باز (در حال پیگیری): <b>{n_open}</b>\n"
+            f"│ 📡 سیگنال کانال‌ها: <b>{n_ch}</b> پست"
+            f" (آخرین به‌روزرسانی {ch_when} تهران)\n"
+            "├──────────────\n"
+            f"│ ⚡ رادار لحظه‌ای تو: {on(sub_on(uid, 'rt'))}\n"
+            f"│ 🧭 رصد جهت بازار تو: {on(sub_on(uid, 'track'))}\n"
+            f"│ 🐋 ردیاب نهنگ تو: {on(sub_on(uid, 'whale'))}\n"
+            "├──────────────\n"
             "│ ⏱ اسکن تحلیل: <b>۵ دقیقه</b>\n"
             "│ ⚡ رادار لحظه‌ای: <b>هر ۲۰ ثانیه</b>\n"
+            "│ 📡 کانال‌ها: <b>هر ۲۰ دقیقه</b>\n"
+            "│ 🐋 نهنگ‌ها: <b>هر ۴۵ ثانیه</b>\n"
             "│ 🟢 وضعیت: فعال\n"
             "╰──────────────────────╯",
             parse_mode="HTML", reply_markup=back_btn())
@@ -2718,12 +2754,46 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "│ <code>/calc ورود حدضرر سرمایه ریسک٪</code> حجم پوزیشن\n"
         "│ <code>/eval</code> عملکرد ربات و دقت پیش‌بینی‌ها\n"
         "│ <code>/pick</code> ارز پیشنهادی ربات در همین لحظه\n"
+        "│ <code>/channels</code> سیگنال کانال‌های تلگرام\n"
         "│ <code>/track on | off</code> رصد جهت بازار نمادهای پیشنهادی\n"
         "│ <code>/whale on | off</code> هشدار معاملات بزرگ نهنگ‌ها\n"
         "│ <code>/status</code> وضعیت ربات\n"
         "╰──────────────────────╯\n\n"
         "کافیست نماد را بفرستی (مثل <code>BTC</code>) تا تحلیل کامل بگیری.",
         parse_mode="HTML")
+
+
+async def channels_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("⏳ دارم سیگنال کانال‌ها را می‌خوانم...")
+    try:
+        await fetch_channels(force=True)
+    except Exception as e:
+        print("channels fetch error:", e)
+    conn = db()
+    c = conn.cursor()
+    c.execute("SELECT symbol, bias, COUNT(*), MAX(ts) FROM ch_signals "
+              "WHERE ts > ? GROUP BY symbol, bias ORDER BY MAX(ts) DESC LIMIT 40",
+              (int(time.time()) - CH_MAX_AGE,))
+    rows = c.fetchall()
+    conn.close()
+    if not rows:
+        return await update.message.reply_text(
+            "📡 فعلاً سیگنالی از کانال‌ها ثبت نشده. کمی بعد دوباره امتحان کن.",
+            parse_mode="HTML")
+    agg = {}
+    for sym, bias, n, ts in rows:
+        d = agg.setdefault(sym, {"BULL": 0, "BEAR": 0, "ts": 0})
+        d[bias] = d.get(bias, 0) + n
+        d["ts"] = max(d["ts"], ts)
+    lines = ["╭── 📡 <b>سیگنال کانال‌های تلگرام</b> ──╮"]
+    for sym, d in sorted(agg.items(), key=lambda kv: -kv[1]["ts"])[:15]:
+        b, s = d["BULL"], d["BEAR"]
+        tag = "🟢 صعودی" if b > s else ("🔴 نزولی" if s > b else "🟡 خنثی")
+        lines.append(f"│ <b>{sym}</b> — {tag} ({b} / {s})")
+    lines.append("╰──────────────────────╯")
+    lines.append("برای دیدن جزئیات هر نماد، همان نماد را بفرست.")
+    await update.message.reply_text("\n".join(lines), parse_mode="HTML",
+                                    disable_web_page_preview=True)
 
 
 async def news_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2783,6 +2853,7 @@ def main():
     app.add_handler(CommandHandler("digest", digest_command))
     app.add_handler(CommandHandler("eval", eval_command))
     app.add_handler(CommandHandler("pick", pick_command))
+    app.add_handler(CommandHandler("channels", channels_command))
     app.add_handler(CommandHandler("track", track_command))
     app.add_handler(CommandHandler("whale", whale_command))
     app.add_handler(CommandHandler(list(OLD_COMMANDS), old_command))
