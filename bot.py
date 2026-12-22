@@ -1899,10 +1899,9 @@ async def action(data, msg, uid, context, edit=True):
         n_wl = c.fetchone()[0]
         c.execute("SELECT COUNT(*), MAX(ts) FROM ch_signals")
         n_ch, ch_ts = c.fetchone()
-        c.execute("SELECT COUNT(*) FROM predictions WHERE closed=0")
+        c.execute("SELECT COUNT(*) FROM predictions WHERE status='OPEN'")
         n_open = c.fetchone()[0]
         conn.close()
-        uid = update.effective_user.id
         ch_when = (datetime.fromtimestamp(ch_ts + IR_TZ_OFFSET * 3600,
                                           timezone.utc).strftime("%H:%M")
                    if ch_ts else "—")
@@ -2846,7 +2845,7 @@ def main():
         print("❌ توکن ربات رو تنظیم کن (متغیر BOT_TOKEN یا داخل کد).")
         return
     init_db()
-    app = (ApplicationBuilder().token(TOKEN)
+    app = (ApplicationBuilder().token(TOKEN).concurrent_updates(True)
            .post_init(post_init).post_shutdown(post_shutdown).build())
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("add", add_watchlist))
@@ -2866,7 +2865,7 @@ def main():
     app.add_handler(CallbackQueryHandler(button_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     print("Bot is running...")
-    app.run_polling(allowed_updates=Update.ALL_TYPES, concurrent_updates=True)
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
 if __name__ == "__main__":
