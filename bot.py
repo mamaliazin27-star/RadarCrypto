@@ -2921,6 +2921,7 @@ def main():
         return
     init_db()
     app = (ApplicationBuilder().token(TOKEN)
+           .concurrent_updates(True)
            .post_init(post_init).post_shutdown(post_shutdown).build())
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("add", add_watchlist))
@@ -2942,20 +2943,15 @@ def main():
     app.add_handler(CallbackQueryHandler(button_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     print("Bot is running...")
-    # اگر نمونه دیگری با همین توکن در حال اجرا باشد تلگرام Conflict می‌دهد؛
-    # به‌جای کرش، لاگ روشن می‌زنیم و بعد از کمی صبر دوباره وصل می‌شویم.
-    while True:
-        try:
-            app.run_polling(allowed_updates=Update.ALL_TYPES,
-                            concurrent_updates=True, drop_pending_updates=False)
-            break
-        except Exception as e:
-            msg = str(e)
-            print("polling error:", repr(e))
-            if "Conflict" in msg:
-                print("⚠️ نمونه دیگری از ربات با همین توکن در حال اجراست "
-                      "(Replicas را ۱ کن و اجرای محلی را ببند).")
-            time.sleep(10)
+    try:
+        app.run_polling(allowed_updates=Update.ALL_TYPES,
+                        drop_pending_updates=False)
+    except Exception as e:
+        print("polling error:", repr(e))
+        if "Conflict" in str(e):
+            print("⚠️ نمونه دیگری از ربات با همین توکن در حال اجراست "
+                  "(Replicas را ۱ کن و اجرای محلی را ببند).")
+        raise
 
 
 if __name__ == "__main__":
