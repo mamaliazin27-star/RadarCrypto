@@ -248,10 +248,14 @@ async def get_session():
 _api_last = {"ts": 0.0}
 API_MIN_GAP = 0.35          # فاصله حداقلی بین دو درخواست (ضد 429)
 _ohlc_cache = {}            # (coin_id, days) -> (ts, data)
+_cg_down = {"until": 0.0, "fails": 0}   # فیوز CoinGecko: بعد از چند خطا موقتاً کنار می‌رود
+_id_sym = {}                            # coin_id -> symbol (برای فالبک MEXC)
 
 
 async def api_get(url, params=None, base=API, raw=False):
     last_err = None
+    if base == API and time.time() < _cg_down["until"]:
+        return None                          # CoinGecko در حالت استراحت
     for attempt in range(2):
         try:
             if base == API:                      # گیت ضد 429 فقط برای CoinGecko
@@ -265,12 +269,65 @@ async def api_get(url, params=None, base=API, raw=False):
                     await asyncio.sleep(3 * (attempt + 1))
                     continue
                 r.raise_for_status()
-                return await r.json()
+                data = await r.json()
+                if base == API:
+                    _cg_down["fails"] = 0
+                return data
         except Exception as e:
             last_err = e
             await asyncio.sleep(1.5 * (attempt + 1))
     print("API error:", url, last_err)
+    if base == API:
+        _cg_down["fails"] += 1
+        if _cg_down["fails"] >= 3:
+            _cg_down["until"] = time.time() + 300
+            _cg_down["fails"] = 0
+            print("⏸ CoinGecko موقتاً کنار گذاشته شد (۵ دقیقه)؛ فالبک‌ها فعال شدند.")
     return None
+
+
+async def global_data():
+    """دامیننس/مارکت‌کپ؛ CoinGecko و اگر خطا داد CoinPaprika."""
+    g = await api_get("/global")
+    if g and g.get("data"):
+        return g
+    try:
+        s = await get_session()
+        async with s.get("https://api.coinpaprika.com/v1/global",
+                         timeout=aiohttp.ClientTimeout(total=20)) as r:
+            if r.status != 200:
+                return None
+            d = await r.json()
+        dom = float(d.get("bitcoin_dominance_percentage") or 0)
+        mc = float(d.get("market_cap_usd") or 0)
+        vol = float(d.get("volume_24h_usd") or 0)
+        return {"data": {
+            "total_market_cap": {"usd": mc},
+            "total_volume": {"usd": vol},
+            "market_cap_percentage": {"btc": dom, "eth": 0},
+            "market_cap_change_percentage_24h_usd": 0,
+        }}
+    except Exception as e:
+        print("global fallback error:", e)
+        return None
+
+
+async def mexc_ohlc(symbol, days):
+    """کندل از MEXC به‌عنوان فالبک OHLC (فرمت CoinGecko: [ts,o,h,l,c])."""
+    iv, lim = ("60m", 200) if int(days) <= 1 else ("4h", 200)
+    url = ("https://api.mexc.com/api/v3/klines?symbol="
+           f"{symbol.upper()}USDT&interval={iv}&limit={lim}")
+    try:
+        s = await get_session()
+        async with s.get(url, timeout=aiohttp.ClientTimeout(total=20)) as r:
+            if r.status != 200:
+                return []
+            rows = await r.json()
+        return [[int(k[0]), float(k[1]), float(k[2]), float(k[3]), float(k[4])]
+                for k in rows]
+    except Exception as e:
+        print("mexc ohlc error:", e)
+        return []
 
 
 async def get_ohlc(coin_id, days, ttl=90):
@@ -285,6 +342,10 @@ async def get_ohlc(coin_id, days, ttl=90):
         await asyncio.sleep(2.0)
         data = await api_get(f"/coins/{coin_id}/ohlc",
                              {"vs_currency": "usd", "days": str(days)}) or []
+    if not data:
+        sym = _id_sym.get(coin_id)
+        if sym:
+            data = await mexc_ohlc(sym, days)
     if data:
         if len(_ohlc_cache) > 400:
             _ohlc_cache.clear()
@@ -304,6 +365,10 @@ async def get_markets(force=False):
         "price_change_percentage": "24h,7d",
     })
     if data:
+        for c in data:
+            cid, sym = c.get("id"), (c.get("symbol") or "").upper()
+            if cid and sym:
+                _id_sym[cid] = sym
         _markets_cache.update(ts=time.time(), data=data)
     return _markets_cache["data"]
 
@@ -530,7 +595,7 @@ async def market_regime(force=False):
         print("regime fng error:", e)
     dom, dom_chg = None, 0.0
     try:
-        g = await api_get("/global")
+        g = await global_data()
         if g and g.get("data"):
             dom = float((g["data"].get("market_cap_percentage") or {}).get("btc") or 0)
     except Exception as e:
@@ -1331,7 +1396,7 @@ async def news_loop(app):
 # ───────────────────────── خلاصه روزانه ─────────────────────────
 async def build_digest():
     fng = await api_get("/fng/?limit=1", base="https://api.alternative.me")
-    glob = await api_get("/global")
+    glob = await global_data()
     markets = await get_markets(force=True)
     lines = ["╭── 🗓 <b>خلاصه روزانه بازار</b> ──╮"]
 
@@ -1825,7 +1890,7 @@ async def action(data, msg, uid, context, edit=True):
                        disable_web_page_preview=True)
             return
         fng = await api_get("/fng/?limit=1", base="https://api.alternative.me")
-        glob = await api_get("/global")
+        glob = await global_data()
         trend = await api_get("/search/trending")
 
         lines = ["╭── 📰 <b>سنتیمنت و بازار</b> ──╮"]
