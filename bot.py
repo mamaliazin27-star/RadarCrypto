@@ -113,7 +113,12 @@ FA_NAMES = {
 # ───────────────────────── دیتابیس ─────────────────────────
 def db():
     conn = sqlite3.connect(DB, timeout=30)
-    conn.execute("PRAGMA journal_mode=WAL")
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute("PRAGMA synchronous=NORMAL")
+    except Exception:
+        pass
     return conn
 
 
@@ -281,6 +286,8 @@ async def get_ohlc(coin_id, days, ttl=90):
         data = await api_get(f"/coins/{coin_id}/ohlc",
                              {"vs_currency": "usd", "days": str(days)}) or []
     if data:
+        if len(_ohlc_cache) > 400:
+            _ohlc_cache.clear()
         _ohlc_cache[key] = (time.time(), data)
     return data
 
@@ -363,6 +370,21 @@ def atr_calc(highs, lows, closes, period=14):
     for t in trs[period:]:
         a = (a * (period - 1) + t) / period
     return a
+
+
+def fmt_big(v):
+    """نمایش خوانای اعداد بزرگ: ۹۰۰ میلیارد، ۳۰ میلیارد ..."""
+    try:
+        v = float(v or 0)
+    except Exception:
+        return "—"
+    if v >= 1e12:
+        return f"{v / 1e12:.2f} تریلیون $"
+    if v >= 1e9:
+        return f"{v / 1e9:.2f} میلیارد $"
+    if v >= 1e6:
+        return f"{v / 1e6:.1f} میلیون $"
+    return f"{v:,.0f} $"
 
 
 def fmt_price(p):
@@ -1550,7 +1572,8 @@ def main_menu():
          InlineKeyboardButton("🧪 عملکرد ربات", callback_data="btn_eval")],
         [InlineKeyboardButton("🧭 رصد جهت بازار", callback_data="btn_track"),
          InlineKeyboardButton("🐋 ردیاب نهنگ", callback_data="btn_whale")],
-        [InlineKeyboardButton("🎯 ارز پیشنهادی امروز", callback_data="btn_pick")],
+        [InlineKeyboardButton("🏆 برترین‌های بازار", callback_data="btn_top"),
+         InlineKeyboardButton("🎯 ارز پیشنهادی امروز", callback_data="btn_pick")],
         [InlineKeyboardButton("⚙️ وضعیت ربات", callback_data="btn_status")],
     ])
 
@@ -1848,6 +1871,35 @@ async def action(data, msg, uid, context, edit=True):
         await send(eval_text(), parse_mode="HTML", reply_markup=back_btn())
         return
 
+    if data == "btn_top":
+        await send("⏳ دارم برترین‌های بازار رو می‌چینم...")
+        markets = await get_markets(force=True)
+        if not markets:
+            return await send(
+                "❌ دریافت دیتای بازار ناموفق بود. کمی بعد دوباره امتحان کن.",
+                reply_markup=back_btn())
+        rows = [c for c in markets if not is_stable(c)]
+        rows.sort(key=lambda c: float(c.get("market_cap") or 0), reverse=True)
+        lines = ["╭── 🏆 <b>برترین‌های بازار</b> ──╮",
+                 "│ مرتب‌شده بر اساس ارزش بازار (مارکت‌کپ)",
+                 "╰──────────────────────────────╯", ""]
+        for i, c in enumerate(rows[:15], 1):
+            sym = (c.get("symbol") or "").upper()
+            ch = float(c.get("price_change_percentage_24h") or 0)
+            ch7 = float(c.get("price_change_percentage_7d_in_currency") or 0)
+            mc = float(c.get("market_cap") or 0)
+            vol = float(c.get("total_volume") or 0)
+            arrow = "🟢" if ch >= 0 else "🔴"
+            lines.append(
+                f"{arrow} <b>{i}. {sym}</b> — {html.escape(c.get('name', ''))}\n"
+                f"├ 💰 قیمت: <code>${fmt_price(c.get('current_price'))}</code>\n"
+                f"├ 📈 ۲۴ساعته: <b>{ch:+.2f}%</b> | ۷روزه: <b>{ch7:+.2f}%</b>\n"
+                f"├ 🏦 مارکت‌کپ: <b>{fmt_big(mc)}</b>\n"
+                f"└ 💦 حجم ۲۴ساعته: <b>{fmt_big(vol)}</b>\n")
+        lines.append("\n🎯 برای «بهترین ستاپ قابل معامله» دکمه ارز پیشنهادی امروز رو بزن.")
+        await send("\n".join(lines), parse_mode="HTML", reply_markup=back_btn())
+        return
+
     if data == "btn_pick":
         await send("🎯 دارم بازار رو غربال می‌کنم و بهترین ستاپ فعلی رو انتخاب می‌کنم...")
         res = await pick_best()
@@ -1899,9 +1951,10 @@ async def action(data, msg, uid, context, edit=True):
         n_wl = c.fetchone()[0]
         c.execute("SELECT COUNT(*), MAX(ts) FROM ch_signals")
         n_ch, ch_ts = c.fetchone()
-        c.execute("SELECT COUNT(*) FROM predictions WHERE status='OPEN'")
+        c.execute("SELECT COUNT(*) FROM predictions WHERE closed=0")
         n_open = c.fetchone()[0]
         conn.close()
+        uid = update.effective_user.id
         ch_when = (datetime.fromtimestamp(ch_ts + IR_TZ_OFFSET * 3600,
                                           timezone.utc).strftime("%H:%M")
                    if ch_ts else "—")
@@ -1984,7 +2037,7 @@ async def list_watchlist(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # دکمه‌های کیبورد نسخه قدیمی (Radar) → اکشن معادل در این نسخه
 OLD_BUTTONS = {
-    "📊 برترین‌ها": "btn_pumps",
+    "📊 برترین‌ها": "btn_top",
     "🌍 وضعیت بازار": "btn_news",
     "📰 خبرها": "btn_news",
     "🗓 خلاصه روزانه": "btn_digest",
@@ -1993,7 +2046,7 @@ OLD_BUTTONS = {
     "✅ فعال‌سازی هشدارها": "btn_status",
 }
 OLD_COMMANDS = {
-    "top": "btn_pumps", "market": "btn_news", "news": "btn_news",
+    "top": "btn_top", "market": "btn_news", "news": "btn_news",
     "digest": "btn_digest", "status": "btn_status", "stop": "btn_status",
     "min": "btn_status",
 }
@@ -2136,6 +2189,11 @@ def pick_text(a, why):
         + "\n\n⚠️ این پیشنهاد تحلیل خودکار ربات است، نه توصیه سرمایه‌گذاری. "
           "حجم پوزیشن و حدضرر را رعایت کن."
     )
+
+
+async def top_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    return await action("btn_top", update.message, update.effective_user.id,
+                        context, edit=False)
 
 
 async def pick_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2618,6 +2676,22 @@ async def scanner_loop(app):
         await asyncio.sleep(SCAN_INTERVAL)
 
 
+async def on_error(update, context):
+    """هر خطای مدیریت‌نشده را لاگ می‌کند تا ربات از کار نیفتد."""
+    err = context.error
+    print("⚠️ handler error:", repr(err))
+    if isinstance(err, Exception) and "message is not modified" in str(err):
+        return
+    try:
+        if isinstance(update, Update) and update.effective_chat:
+            await context.bot.send_message(
+                update.effective_chat.id,
+                "⚠️ یه خطای موقت پیش اومد. دوباره امتحان کن.",
+                parse_mode="HTML")
+    except Exception:
+        pass
+
+
 async def post_shutdown(app):
     global _session
     if _session and not _session.closed:
@@ -2758,6 +2832,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "│ <code>/digest on | off</code> ارسال خودکار ۹ صبح تهران\n"
         "│ <code>/calc ورود حدضرر سرمایه ریسک٪</code> حجم پوزیشن\n"
         "│ <code>/eval</code> عملکرد ربات و دقت پیش‌بینی‌ها\n"
+        "│ <code>/top</code> برترین‌های بازار (مارکت‌کپ)\n"
         "│ <code>/pick</code> ارز پیشنهادی ربات در همین لحظه\n"
         "│ <code>/channels</code> سیگنال کانال‌های تلگرام\n"
         "│ <code>/track on | off</code> رصد جهت بازار نمادهای پیشنهادی\n"
@@ -2845,7 +2920,7 @@ def main():
         print("❌ توکن ربات رو تنظیم کن (متغیر BOT_TOKEN یا داخل کد).")
         return
     init_db()
-    app = (ApplicationBuilder().token(TOKEN).concurrent_updates(True)
+    app = (ApplicationBuilder().token(TOKEN)
            .post_init(post_init).post_shutdown(post_shutdown).build())
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("add", add_watchlist))
@@ -2857,15 +2932,30 @@ def main():
     app.add_handler(CommandHandler("calc", calc_command))
     app.add_handler(CommandHandler("digest", digest_command))
     app.add_handler(CommandHandler("eval", eval_command))
+    app.add_handler(CommandHandler("top", top_command))
     app.add_handler(CommandHandler("pick", pick_command))
     app.add_handler(CommandHandler("channels", channels_command))
     app.add_handler(CommandHandler("track", track_command))
     app.add_handler(CommandHandler("whale", whale_command))
     app.add_handler(CommandHandler(list(OLD_COMMANDS), old_command))
+    app.add_error_handler(on_error)
     app.add_handler(CallbackQueryHandler(button_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     print("Bot is running...")
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
+    # اگر نمونه دیگری با همین توکن در حال اجرا باشد تلگرام Conflict می‌دهد؛
+    # به‌جای کرش، لاگ روشن می‌زنیم و بعد از کمی صبر دوباره وصل می‌شویم.
+    while True:
+        try:
+            app.run_polling(allowed_updates=Update.ALL_TYPES,
+                            concurrent_updates=True, drop_pending_updates=False)
+            break
+        except Exception as e:
+            msg = str(e)
+            print("polling error:", repr(e))
+            if "Conflict" in msg:
+                print("⚠️ نمونه دیگری از ربات با همین توکن در حال اجراست "
+                      "(Replicas را ۱ کن و اجرای محلی را ببند).")
+            time.sleep(10)
 
 
 if __name__ == "__main__":
