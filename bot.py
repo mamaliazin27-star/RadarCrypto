@@ -40,7 +40,7 @@ DATA_DIR = os.environ.get("DATA_DIR", os.path.dirname(os.path.abspath(__file__))
 os.makedirs(DATA_DIR, exist_ok=True)
 DB = os.path.join(DATA_DIR, "crypto_bot.db")
 
-SCAN_INTERVAL = 300      # اسکن تحلیل واچ‌لیست (هر ۵ دقیقه)
+SCAN_INTERVAL = 600      # اسکن تحلیل واچ‌لیست (هر ۱۰ دقیقه)
 ALERT_COOLDOWN = 7200    # فاصله هشدار سیگنال تکنیکال
 
 # ── رادار لحظه‌ای کندل‌به‌کندل ──
@@ -249,7 +249,33 @@ _api_last = {"ts": 0.0}
 API_MIN_GAP = 0.35          # فاصله حداقلی بین دو درخواست (ضد 429)
 _ohlc_cache = {}            # (coin_id, days) -> (ts, data)
 _cg_down = {"until": 0.0, "fails": 0}   # فیوز CoinGecko: بعد از چند خطا موقتاً کنار می‌رود
-_id_sym = {}                            # coin_id -> symbol (برای فالبک MEXC)
+_id_sym = {                             # coin_id -> symbol (برای فالبک MEXC)
+    "bitcoin": "BTC", "ethereum": "ETH", "ripple": "XRP", "solana": "SOL",
+    "binancecoin": "BNB", "dogecoin": "DOGE", "cardano": "ADA",
+    "tron": "TRX", "avalanche-2": "AVAX", "chainlink": "LINK",
+    "polkadot": "DOT", "litecoin": "LTC", "bitcoin-cash": "BCH",
+    "shiba-inu": "SHIB", "toncoin": "TON", "stellar": "XLM",
+    "uniswap": "UNI", "matic-network": "MATIC", "polygon-ecosystem-token": "POL",
+    "near": "NEAR", "aptos": "APT", "arbitrum": "ARB", "optimism": "OP",
+    "sui": "SUI", "pepe": "PEPE", "filecoin": "FIL", "cosmos": "ATOM",
+    "hedera-hashgraph": "HBAR", "internet-computer": "ICP", "ethereum-classic": "ETC",
+    "monero": "XMR", "aave": "AAVE", "maker": "MKR", "injective-protocol": "INJ",
+    "render-token": "RENDER", "fetch-ai": "FET", "algorand": "ALGO",
+    "vechain": "VET", "fantom": "FTM", "sei-network": "SEI", "celestia": "TIA",
+    "starknet": "STRK", "worldcoin-wld": "WLD", "bonk": "BONK", "dogwifcoin": "WIF",
+    "the-open-network": "TON", "kaspa": "KAS", "bittensor": "TAO",
+    "immutable-x": "IMX", "mantle": "MNT", "jupiter-exchange-solana": "JUP",
+    "ondo-finance": "ONDO", "ethena": "ENA", "dydx-chain": "DYDX",
+    "gala": "GALA", "sandbox": "SAND", "decentraland": "MANA",
+    "axie-infinity": "AXS", "chiliz": "CHZ", "curve-dao-token": "CRV",
+    "lido-dao": "LDO", "thorchain": "RUNE", "zcash": "ZEC", "dash": "DASH",
+    "eos": "EOS", "neo": "NEO", "iota": "IOTA", "qtum": "QTUM",
+    "theta-token": "THETA", "flow": "FLOW", "mina-protocol": "MINA",
+    "pyth-network": "PYTH", "stacks": "STX", "ordinals": "ORDI",
+    "blockstack": "STX", "kucoin-shares": "KCS", "okb": "OKB",
+    "crypto-com-chain": "CRO", "leo-token": "LEO", "bitget-token": "BGB",
+    "hyperliquid": "HYPE", "berachain-bera": "BERA", "movement": "MOVE",
+}
 
 
 async def api_get(url, params=None, base=API, raw=False):
@@ -353,6 +379,41 @@ async def get_ohlc(coin_id, days, ttl=90):
     return data
 
 
+async def paprika_markets():
+    """فالبک بازار (CoinGecko down): CoinPaprika → فرمت سازگار با get_markets."""
+    try:
+        s = await get_session()
+        async with s.get("https://api.coinpaprika.com/v1/tickers?quotes=USD",
+                         timeout=aiohttp.ClientTimeout(total=40)) as r:
+            if r.status != 200:
+                return []
+            rows = await r.json()
+    except Exception as e:
+        print("paprika markets error:", e)
+        return []
+    out = []
+    for d in rows or []:
+        q = ((d.get("quotes") or {}).get("USD") or {})
+        sym = (d.get("symbol") or "").upper()
+        price = q.get("price")
+        if not sym or not price:
+            continue
+        cid = d.get("id") or sym.lower()
+        _id_sym[cid] = sym
+        out.append({
+            "id": cid,
+            "symbol": sym,
+            "name": d.get("name") or sym,
+            "current_price": price,
+            "price_change_percentage_24h": q.get("percent_change_24h"),
+            "price_change_percentage_7d_in_currency": q.get("percent_change_7d"),
+            "total_volume": q.get("volume_24h"),
+            "market_cap": q.get("market_cap"),
+        })
+    out.sort(key=lambda x: x.get("market_cap") or 0, reverse=True)
+    return out[:250]
+
+
 _markets_cache = {"ts": 0.0, "data": []}
 
 
@@ -364,6 +425,8 @@ async def get_markets(force=False):
         "page": 1, "sparkline": "false",
         "price_change_percentage": "24h,7d",
     })
+    if not data:
+        data = await paprika_markets()
     if data:
         for c in data:
             cid, sym = c.get("id"), (c.get("symbol") or "").upper()
@@ -2850,6 +2913,7 @@ async def post_shutdown(app):
 
 
 async def post_init(app):
+    print("✅ GapCrypto Radar Bot started — ۸ حلقه پس‌زمینه روشن شد.")
     asyncio.create_task(scanner_loop(app))
     asyncio.create_task(rt_loop(app))
     asyncio.create_task(news_loop(app))
