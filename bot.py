@@ -2752,9 +2752,19 @@ async def scanner_loop(app):
         await asyncio.sleep(SCAN_INTERVAL)
 
 
+_conflict_last = [0.0]
+
+
 async def on_error(update, context):
     """هر خطای مدیریت‌نشده را لاگ می‌کند تا ربات از کار نیفتد."""
     err = context.error
+    if "Conflict" in str(err) or "terminated by other getUpdates" in str(err):
+        now = time.time()
+        if now - _conflict_last[0] > 60:
+            _conflict_last[0] = now
+            print("⚠️ Conflict: نمونه دیگری از ربات با همین توکن در حال "
+                  "getUpdates است. Replicas=1 و سرویس/اجرای تکراری را ببند.")
+        return
     print("⚠️ handler error:", repr(err))
     if isinstance(err, Exception) and "message is not modified" in str(err):
         return
@@ -2991,11 +3001,7 @@ async def old_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ───────────────────────── اجرا ─────────────────────────
-def main():
-    if TOKEN == "YOUR_TELEGRAM_BOT_TOKEN":
-        print("❌ توکن ربات رو تنظیم کن (متغیر BOT_TOKEN یا داخل کد).")
-        return
-    init_db()
+def build_app():
     app = (ApplicationBuilder().token(TOKEN)
            .concurrent_updates(True)
            .post_init(post_init).post_shutdown(post_shutdown).build())
@@ -3018,16 +3024,36 @@ def main():
     app.add_error_handler(on_error)
     app.add_handler(CallbackQueryHandler(button_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
-    print("Bot is running...")
-    try:
-        app.run_polling(allowed_updates=Update.ALL_TYPES,
-                        drop_pending_updates=False)
-    except Exception as e:
-        print("polling error:", repr(e))
-        if "Conflict" in str(e):
-            print("⚠️ نمونه دیگری از ربات با همین توکن در حال اجراست "
-                  "(Replicas را ۱ کن و اجرای محلی را ببند).")
-        raise
+    return app
+
+
+def main():
+    if TOKEN == "YOUR_TELEGRAM_BOT_TOKEN":
+        print("❌ توکن ربات رو تنظیم کن (متغیر BOT_TOKEN یا داخل کد).")
+        return
+    init_db()
+    for attempt in range(1, 6):
+        try:
+            app = build_app()
+            print(f"Bot is running... (تلاش {attempt})")
+            app.run_polling(allowed_updates=Update.ALL_TYPES,
+                            drop_pending_updates=False)
+            return
+        except Exception as e:
+            msg = str(e)
+            print("polling error:", repr(e))
+            if "Conflict" in msg or "terminated by other getUpdates" in msg:
+                wait = 10 * attempt
+                print("⚠️ نمونه دیگری از ربات با همین توکن در حال getUpdates است "
+                      f"(Replicas را ۱ کن و اجرای محلی/سرویس تکراری را ببند). "
+                      f"تلاش دوباره بعد از {wait} ثانیه...")
+                time.sleep(wait)
+                continue
+            print("❌ اجرای ربات متوقف شد؛ پروسه بسته می‌شود تا Railway دوباره "
+                  "راه‌اندازی کند.")
+            return
+    print("❌ بعد از چند تلاش هنوز Conflict داریم؛ نمونه تکراری را ببند و "
+          "سرویس را ری‌استارت کن.")
 
 
 if __name__ == "__main__":
