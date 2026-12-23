@@ -1568,10 +1568,8 @@ def main_menu():
          InlineKeyboardButton("🧮 ماشین‌حساب ریسک", callback_data="btn_calc")],
         [InlineKeyboardButton("📰 اخبار لحظه‌ای", callback_data="btn_news"),
          InlineKeyboardButton("🗓 خلاصه روزانه", callback_data="btn_digest")],
-        [InlineKeyboardButton("⚡ رادار لحظه‌ای", callback_data="btn_rt"),
+        [InlineKeyboardButton("🔔 سرویس‌های هشدار", callback_data="btn_svc"),
          InlineKeyboardButton("🧪 عملکرد ربات", callback_data="btn_eval")],
-        [InlineKeyboardButton("🧭 رصد جهت بازار", callback_data="btn_track"),
-         InlineKeyboardButton("🐋 ردیاب نهنگ", callback_data="btn_whale")],
         [InlineKeyboardButton("🏆 برترین‌های بازار", callback_data="btn_top"),
          InlineKeyboardButton("🎯 ارز پیشنهادی امروز", callback_data="btn_pick")],
         [InlineKeyboardButton("⚙️ وضعیت ربات", callback_data="btn_status")],
@@ -1594,6 +1592,11 @@ def rt_btn(on):
 def sub_on(uid, kind):
     conn = db()
     c = conn.cursor()
+    if kind == "rt":
+        c.execute("SELECT enabled FROM rt_users WHERE user_id=?", (uid,))
+        row = c.fetchone()
+        conn.close()
+        return bool(row[0]) if row else False
     c.execute("SELECT enabled FROM alert_subs WHERE user_id=? AND kind=?", (uid, kind))
     row = c.fetchone()
     conn.close()
@@ -1606,6 +1609,10 @@ def sub_toggle(uid, kind):
     conn.execute("INSERT INTO alert_subs(user_id, kind, enabled) VALUES(?,?,?) "
                  "ON CONFLICT(user_id, kind) DO UPDATE SET enabled=excluded.enabled",
                  (uid, kind, val))
+    if kind == "rt":
+        conn.execute("INSERT INTO rt_users(user_id, enabled) VALUES(?,?) "
+                     "ON CONFLICT(user_id) DO UPDATE SET enabled=excluded.enabled",
+                     (uid, val))
     conn.commit()
     conn.close()
     return val
@@ -1627,6 +1634,39 @@ def whale_btn(uid):
                               callback_data="btn_whale_toggle")],
         [InlineKeyboardButton("🔙 بازگشت به منو", callback_data="btn_back")],
     ])
+
+
+def svc_panel(uid):
+    rt_on = sub_on(uid, "rt")
+    tr_on = sub_on(uid, "track")
+    wh_on = sub_on(uid, "whale")
+    n_on = sum([rt_on, tr_on, wh_on])
+    mark = lambda v: "🟢 روشن" if v else "⚪ خاموش"
+    text = (
+        "╭── 🔔 <b>سرویس‌های هشدار</b> ──╮\n"
+        f"│ ⚡ رادار لحظه‌ای: <b>{mark(rt_on)}</b>\n"
+        "│   └ جهش/ریزش/انفجار حجم، کندل ۱ دقیقه‌ای\n"
+        f"│ 🧭 رصد جهت بازار: <b>{mark(tr_on)}</b>\n"
+        "│   └ تغییر جهت نمادهای رصدشده\n"
+        f"│ 🐋 ردیاب نهنگ: <b>{mark(wh_on)}</b>\n"
+        "│   └ معاملات بزرگ‌تر از حد آستانه\n"
+        "├──────────────\n"
+        f"│ وضعیت کل: <b>{n_on} از ۳ روشن</b>\n"
+        "╰──────────────────────╯\n\n"
+        "با یک لمس هر کدوم رو روشن/خاموش کن؛ نیازی به دستور نیست."
+    )
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton(("🔕 خاموش کردن رادار" if rt_on else "✅ روشن کردن رادار"),
+                              callback_data="btn_rt_toggle")],
+        [InlineKeyboardButton(("🔕 خاموش کردن رصد جهت" if tr_on else "✅ روشن کردن رصد جهت"),
+                              callback_data="btn_track_toggle")],
+        [InlineKeyboardButton(("🔕 خاموش کردن ردیاب نهنگ" if wh_on else "✅ روشن کردن ردیاب نهنگ"),
+                              callback_data="btn_whale_toggle")],
+        [InlineKeyboardButton("✅ روشن کردن همه" if n_on < 3 else "🔕 خاموش کردن همه",
+                              callback_data="btn_svc_all")],
+        [InlineKeyboardButton("🔙 بازگشت به منو", callback_data="btn_back")],
+    ])
+    return text, kb
 
 
 def whale_text(uid):
@@ -1827,9 +1867,12 @@ async def action(data, msg, uid, context, edit=True):
         c.execute("INSERT INTO rt_users(user_id, enabled) VALUES(?,?) "
                   "ON CONFLICT(user_id) DO UPDATE SET enabled=excluded.enabled",
                   (uid, newv))
+        c.execute("INSERT INTO alert_subs(user_id, kind, enabled) VALUES(?,?,?) "
+                  "ON CONFLICT(user_id, kind) DO UPDATE SET enabled=excluded.enabled",
+                  (uid, "rt", newv))
         conn.commit()
         conn.close()
-        return await action("btn_rt", msg, uid, context, edit=edit)
+        return await action("btn_svc", msg, uid, context, edit=edit)
 
     if data == "btn_rt":
         conn = db()
@@ -1845,7 +1888,7 @@ async def action(data, msg, uid, context, edit=True):
             "│ ⏱ هر ۲۰ ثانیه، کندل ۱ دقیقه‌ای\n"
             f"│ 🎯 نمادها: <code>{syms}</code>\n"
             "╰──────────────────────╯\n\n"
-            "روشن/خاموش: <code>/rt on</code> یا <code>/rt off</code>\n"
+            "روشن/خاموش با دکمه پایین 👇\n"
             "افزودن نماد: <code>/add SOL</code> (به رادار هم اضافه می‌شود)",
             parse_mode="HTML", reply_markup=rt_btn(on))
         return
@@ -1921,40 +1964,67 @@ async def action(data, msg, uid, context, edit=True):
         return
 
     if data == "btn_track_toggle":
-        val = sub_toggle(uid, "track")
-        await send(
-            f"🧭 هشدار تغییر جهت {'روشن ✅' if val else 'خاموش 🔕'} شد."
-            + ("\nهر بار جهت بازار یک نماد رصدشده عوض بشه، در لحظه خبر می‌دم."
-               if val else ""),
-            parse_mode="HTML", reply_markup=track_btn(uid))
-        return
+        sub_toggle(uid, "track")
+        return await action("btn_svc", msg, uid, context, edit=edit)
 
     if data == "btn_whale":
         await send(whale_text(uid), parse_mode="HTML", reply_markup=whale_btn(uid))
         return
 
     if data == "btn_whale_toggle":
-        val = sub_toggle(uid, "whale")
-        await send(
-            f"🐋 هشدار نهنگ {'روشن ✅' if val else 'خاموش 🔕'} شد."
-            + (f"\nهر معامله بزرگ‌تر از <b>${WHALE_MIN_USD:,.0f}</b> روی نمادهای رادار "
-               "در لحظه گزارش می‌شه." if val else ""),
-            parse_mode="HTML", reply_markup=whale_btn(uid))
+        sub_toggle(uid, "whale")
+        return await action("btn_svc", msg, uid, context, edit=edit)
+
+    if data == "btn_svc_all":
+        on = [sub_on(uid, k) for k in ("rt", "track", "whale")]
+        target = 0 if all(on) else 1
+        conn = db()
+        for k in ("rt", "track", "whale"):
+            conn.execute("INSERT INTO alert_subs(user_id, kind, enabled) VALUES(?,?,?) "
+                         "ON CONFLICT(user_id, kind) DO UPDATE SET enabled=excluded.enabled",
+                         (uid, k, target))
+        conn.execute("INSERT INTO rt_users(user_id, enabled) VALUES(?,?) "
+                     "ON CONFLICT(user_id) DO UPDATE SET enabled=excluded.enabled",
+                     (uid, target))
+        conn.commit()
+        conn.close()
+        return await action("btn_svc", msg, uid, context, edit=edit)
+
+    if data == "btn_svc":
+        text, kb = svc_panel(uid)
+        await send(text, parse_mode="HTML", reply_markup=kb)
         return
 
     if data == "btn_status":
-        conn = db()
-        c = conn.cursor()
-        c.execute("SELECT COUNT(*) FROM analysis_history")
-        n_hist = c.fetchone()[0]
-        c.execute("SELECT COUNT(*) FROM watchlist")
-        n_wl = c.fetchone()[0]
-        c.execute("SELECT COUNT(*), MAX(ts) FROM ch_signals")
-        n_ch, ch_ts = c.fetchone()
-        c.execute("SELECT COUNT(*) FROM predictions WHERE closed=0")
-        n_open = c.fetchone()[0]
-        conn.close()
-        uid = update.effective_user.id
+        n_hist = n_wl = n_ch = n_open = 0
+        ch_ts = None
+        try:
+            conn = db()
+            c = conn.cursor()
+            for q in ("SELECT COUNT(*) FROM analysis_history",
+                      "SELECT COUNT(*) FROM watchlist"):
+                try:
+                    c.execute(q)
+                    v = c.fetchone()[0]
+                except Exception:
+                    v = 0
+                if "analysis_history" in q:
+                    n_hist = v
+                else:
+                    n_wl = v
+            try:
+                c.execute("SELECT COUNT(*), MAX(ts) FROM ch_signals")
+                n_ch, ch_ts = c.fetchone()
+            except Exception:
+                pass
+            try:
+                c.execute("SELECT COUNT(*) FROM predictions WHERE status='OPEN'")
+                n_open = c.fetchone()[0]
+            except Exception:
+                pass
+            conn.close()
+        except Exception as e:
+            print("status error:", repr(e))
         ch_when = (datetime.fromtimestamp(ch_ts + IR_TZ_OFFSET * 3600,
                                           timezone.utc).strftime("%H:%M")
                    if ch_ts else "—")
@@ -2045,6 +2115,12 @@ OLD_BUTTONS = {
     "🔕 قطع هشدارها": "btn_status",
     "✅ فعال‌سازی هشدارها": "btn_status",
 }
+OLD_BUTTONS.update({
+    "⚡ رادار لحظه‌ای": "btn_svc",
+    "🧭 رصد جهت بازار": "btn_svc",
+    "🐋 ردیاب نهنگ": "btn_svc",
+})
+
 OLD_COMMANDS = {
     "top": "btn_top", "market": "btn_news", "news": "btn_news",
     "digest": "btn_digest", "status": "btn_status", "stop": "btn_status",
