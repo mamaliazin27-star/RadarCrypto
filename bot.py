@@ -13,6 +13,7 @@ GapCrypto Radar Bot — نسخه نهایی (Railway / GitHub / Telegram)
 import asyncio
 import html
 import io
+import math
 import os
 import re
 import sqlite3
@@ -663,8 +664,25 @@ async def analyze_symbol(symbol):
     else:
         tp, tp2, sl = price + tp1_d, price + tp2_d, price - risk
 
+    sym_u = (coin.get("symbol") or symbol).upper()
+    tv = {}
+    try:
+        tv = (await tv_scan([sym_u])).get(sym_u, {})
+    except Exception as e:
+        print("tv attach error:", sym_u, e)
+    if tv:
+        # تأیید یا تضعیف سیگنال با نمودار TradingView
+        if signal == "LONG" and tv["score"] <= -1.2:
+            reasons.append("⚠️ نمودار TradingView مخالف سیگنال بود")
+        elif signal == "SHORT" and tv["score"] >= 1.2:
+            reasons.append("⚠️ نمودار TradingView مخالف سیگنال بود")
+        elif signal == "LONG" and tv["score"] >= 1.2:
+            reasons.append("✅ تأیید نمودار TradingView (صعودی)")
+        elif signal == "SHORT" and tv["score"] <= -1.2:
+            reasons.append("✅ تأیید نمودار TradingView (نزولی)")
+
     return {
-        "symbol": (coin.get("symbol") or symbol).upper(),
+        "symbol": sym_u,
         "name": coin.get("name", ""),
         "price": price, "entry": price, "tp": tp, "tp2": tp2, "sl": sl,
         "atr": atr, "risk_pct": (risk / price * 100.0) if price else 0.0,
@@ -680,6 +698,7 @@ async def analyze_symbol(symbol):
         "mtf": mtf, "coin_id": coin["id"], "ch": ch,
         "closes": closes[-40:],
         "volume": coin.get("total_volume"), "mcap": coin.get("market_cap"),
+        "tv": tv,
     }
 
 
@@ -1749,6 +1768,9 @@ def analysis_text(a, count):
         f"└ 🚧 مقاومت: <code>${fmt_price(a['resistance'])}</code>\n\n"
         f"🧠 <b>دلایل</b>\n{reasons}\n\n"
         f"📊 RSI: <b>{rsi_txt}</b> | 24h: <b>{a['ch24']:+.2f}%</b> | 7d: <b>{a['ch7']:+.2f}%</b>\n"
+        + (f"💎 ارزش بازار: <b>{fmt_big(a['mcap'])}</b> | حجم ۲۴ساعته: <b>{fmt_big(a.get('volume') or 0)}</b>\n"
+           if a.get("mcap") else "")
+        + tv_text(a)
         + (ch_text(a["ch"]) if a.get("ch") else "")
         + plan_text(a) +
         "\n\n⚖️ <i>تحلیل خودکار است و توصیه سرمایه‌گذاری نیست.</i>"
@@ -2385,6 +2407,130 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         reply_markup=main_menu())
 
 
+# ─────────────────── اسکنر نمودار TradingView ───────────────────
+TV_URL = "https://scanner.tradingview.com/crypto/scan"
+TV_COLS = ["close", "change", "volume",
+           "RSI|60", "RSI|240",
+           "Recommend.All|60", "Recommend.All|240",
+           "EMA20|60", "EMA50|60", "SMA200|240",
+           "ADX|60", "ATR|60", "relative_volume_10d_calc"]
+_tv_cache = {"ts": 0.0, "data": {}}
+
+
+def _tv_num(v):
+    try:
+        return float(v)
+    except Exception:
+        return None
+
+
+async def tv_scan(symbols, ttl=180):
+    """خواندن هم‌زمان چند نماد از اسکنر TradingView (یک درخواست برای همه).
+
+    خروجی: {SYMBOL: {"price","chg","rsi60","rsi240","rec60","rec240",
+                     "ema20","ema50","sma200","adx","atr","rvol","score","note"}}
+    """
+    syms = [s.upper() for s in symbols if s]
+    if not syms:
+        return {}
+    now = time.time()
+    if now - _tv_cache["ts"] < ttl and _tv_cache["data"]:
+        hit = {s: _tv_cache["data"][s] for s in syms if s in _tv_cache["data"]}
+        if len(hit) == len(syms):
+            return hit
+    body = {"symbols": {"tickers": [f"MEXC:{s}USDT" for s in syms],
+                        "query": {"types": []}},
+            "columns": TV_COLS}
+    out = {}
+    try:
+        s = await get_session()
+        async with s.post(TV_URL, json=body,
+                          timeout=aiohttp.ClientTimeout(total=20)) as r:
+            if r.status != 200:
+                print("tv scan status:", r.status)
+                return {}
+            d = await r.json()
+    except Exception as e:
+        print("tv scan error:", e)
+        return {}
+    for row in (d or {}).get("data", []):
+        tick = (row.get("s") or "").split(":")[-1]
+        sym = tick.replace("USDT", "")
+        v = row.get("d") or []
+        if len(v) < len(TV_COLS):
+            continue
+        (price, chg, vol, r60, r240, rec60, rec240,
+         e20, e50, s200, adx, atr, rvol) = v[:13]
+        price = _tv_num(price)
+        if not price:
+            continue
+        r60, r240 = _tv_num(r60), _tv_num(r240)
+        rec60, rec240 = _tv_num(rec60), _tv_num(rec240)
+        e20, e50, s200 = _tv_num(e20), _tv_num(e50), _tv_num(s200)
+        adx, atr, rvol = _tv_num(adx), _tv_num(atr), _tv_num(rvol)
+
+        # ── امتیاز جهت‌دار نمودار: منفی = نزولی، مثبت = صعودی
+        sc, note = 0.0, []
+        if rec60 is not None:
+            sc += rec60 * 2.0
+        if rec240 is not None:
+            sc += rec240 * 2.0
+        if r60 is not None:
+            if r60 < 30:
+                sc += 0.8; note.append("RSI۱ساعته اشباع فروش")
+            elif r60 > 70:
+                sc -= 0.8; note.append("RSI۱ساعته اشباع خرید")
+        if r240 is not None:
+            if r240 < 32:
+                sc += 0.6; note.append("RSI۴ساعته اشباع فروش")
+            elif r240 > 68:
+                sc -= 0.6; note.append("RSI۴ساعته اشباع خرید")
+        if e20 and e50:
+            sc += 0.5 if e20 > e50 else -0.5
+        if s200:
+            sc += 0.5 if price > s200 else -0.5
+        if adx is not None:
+            if adx >= 25:
+                note.append(f"روند قوی (ADX {adx:.0f})")
+            elif adx < 18:
+                sc *= 0.7
+                note.append("بازار بی‌روند (ADX پایین)")
+        if rvol is not None and rvol >= 1.5:
+            note.append(f"حجم نسبی {rvol:.1f}×")
+        out[sym] = {"price": price, "chg": _tv_num(chg), "vol": _tv_num(vol),
+                    "rsi60": r60, "rsi240": r240, "rec60": rec60, "rec240": rec240,
+                    "ema20": e20, "ema50": e50, "sma200": s200,
+                    "adx": adx, "atr": atr, "rvol": rvol,
+                    "score": sc, "note": note}
+    if out:
+        _tv_cache.update(ts=time.time(), data=out)
+    return out
+
+
+def tv_text(a):
+    """خط خلاصه نمودار TradingView برای کارت تحلیل/پیشنهاد."""
+    tv = a.get("tv")
+    if not tv:
+        return ""
+    def f(x, d=1):
+        return "—" if x is None else f"{x:.{d}f}"
+    bias = "صعودی 🟢" if tv["score"] >= 1.2 else (
+        "نزولی 🔴" if tv["score"] <= -1.2 else "خنثی 🟡")
+    lines = ["\n\n📡 <b>نمودار TradingView</b>",
+             f"├ نظر کلی: <b>{bias}</b> (امتیاز {tv['score']:+.1f})",
+             f"├ RSI ۱ساعته/۴ساعته: <b>{f(tv['rsi60'])}</b> / <b>{f(tv['rsi240'])}</b>",
+             f"├ Recommend.All: <b>{f(tv['rec60'], 2)}</b> / <b>{f(tv['rec240'], 2)}</b>",
+             f"├ EMA20/50 (۱ساعته): <b>{fmt_price(tv['ema20']) if tv['ema20'] else '—'}</b> / "
+             f"<b>{fmt_price(tv['ema50']) if tv['ema50'] else '—'}</b>",
+             f"├ SMA200 (۴ساعته): <b>{fmt_price(tv['sma200']) if tv['sma200'] else '—'}</b>",
+             f"├ ADX: <b>{f(tv['adx'])}</b> | حجم نسبی: <b>{f(tv['rvol'], 2)}×</b>"]
+    if not tv["note"]:
+        lines[-1] = lines[-1].replace("├ ADX", "└ ADX", 1)
+    if tv["note"]:
+        lines.append("└ " + " | ".join(html.escape(n) for n in tv["note"]))
+    return "\n".join(lines) + "\n"
+
+
 # ─────────────────── ارز پیشنهادی (بهترین ستاپ فعلی) ───────────────────
 PICK_POOL = 24          # چند نماد از بازار غربال می‌شود
 PICK_MIN_SCORE = 2      # حداقل قدرت سیگنال
@@ -2429,7 +2575,13 @@ async def pick_best():
             vol = float(c.get("total_volume") or 0)
         except Exception:
             continue
+        try:
+            mc = float(c.get("market_cap") or 0)
+        except Exception:
+            mc = 0.0
         if vol < 20_000_000 or is_stable(c):
+            continue
+        if mc and mc < 50_000_000:      # ارزش بازار ناچیز = ریسک نقدشوندگی
             continue
         pool.append((vol, c))
     pool.sort(key=lambda x: -x[0])
@@ -2476,6 +2628,21 @@ async def pick_best():
         if a["signal"] == "SHORT" and a["ch24"] < 0:
             q += 1
         q -= mtf.get("against", 0) * 1.5      # مخالفت تایم‌فریم = جریمه، نه رد کامل
+        # ── تأیید نمودار TradingView
+        tv = a.get("tv") or {}
+        tvs = tv.get("score")
+        if tvs is not None:
+            if a["signal"] == "LONG":
+                q += 2.0 if tvs >= 1.2 else (-3.0 if tvs <= -1.2 else 0.0)
+            else:
+                q += 2.0 if tvs <= -1.2 else (-3.0 if tvs >= 1.2 else 0.0)
+        # ── وزن ارزش بازار (پروژه‌های بزرگ‌تر = اعتبار و نقدشوندگی بیشتر)
+        try:
+            mc = float(a.get("mcap") or 0)
+        except Exception:
+            mc = 0.0
+        if mc > 0:
+            q += max(0.0, min(2.5, math.log10(mc / 1e9) + 0.5))
         q -= (tier - 1) * 1.0                 # پله‌های شل‌تر امتیاز کمتری دارند
         if a["symbol"] in recent:
             q -= 1.5                          # نماد تکراری فقط اگر بهتر باشد
@@ -2507,6 +2674,11 @@ async def pick_best():
         ch = a.get("ch") or {}
         why = (f"قدرت سیگنال {abs(a['score'])} | هم‌جهتی تایم‌فریم {mtf.get('agree', 0)} از ۲"
                + (" | تأیید کانال‌های سیگنال" if ch.get("n") else ""))
+        tv = a.get("tv") or {}
+        if tv.get("score") is not None:
+            why += f" | نمودار TV {tv['score']:+.1f}"
+        if a.get("mcap"):
+            why += f" | ارزش بازار {fmt_big(a['mcap'])}"
         if mtf.get("against", 0):
             why += f" | ⚠️ {mtf['against']} تایم‌فریم مخالف"
         out.append((a, why))
@@ -2544,7 +2716,8 @@ def pick_text(a, why):
         f"│ قیمت: <b>${fmt_price(a['price'])}</b>\n"
         f"│ ۲۴ساعته: <b>{a['ch24']:+.2f}%</b> | ۷روزه: <b>{a['ch7']:+.2f}%</b>\n"
         f"│ RSI: <b>{a['rsi']:.1f}</b>\n"
-        f"│ دلیل انتخاب: {html.escape(why)}\n"
+        + (f"│ 💎 ارزش بازار: <b>{fmt_big(a['mcap'])}</b>\n" if a.get("mcap") else "")
+        + f"│ دلیل انتخاب: {html.escape(why)}\n"
         + _ch_levels(a)
         + "╰──────────────────────╯\n\n"
         + analysis_text(a, count_analysis(a["symbol"]))
@@ -2562,7 +2735,8 @@ def pick_alt_text(a, why, idx):
         f"│ تارگت <b>${fmt_price(a['tp'])}</b> → <b>${fmt_price(a['tp2'])}</b> | "
         f"حدضرر <b>${fmt_price(a['sl'])}</b>\n"
         f"│ RSI <b>{a['rsi']:.1f}</b> | ۲۴ساعته <b>{a['ch24']:+.2f}%</b>\n"
-        f"│ {html.escape(why)}"
+        + (f"│ 💎 ارزش بازار <b>{fmt_big(a['mcap'])}</b>\n" if a.get("mcap") else "")
+        + f"│ {html.escape(why)}"
     )
 
 
