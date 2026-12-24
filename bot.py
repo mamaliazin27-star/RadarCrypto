@@ -174,6 +174,9 @@ def init_db():
             c.execute(f"ALTER TABLE ch_signals ADD COLUMN {col} {typ}")
         except Exception:
             pass
+    c.execute("""CREATE TABLE IF NOT EXISTS pick_log(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, symbol TEXT, ts INTEGER,
+        signal TEXT, q REAL)""")
     c.execute("""CREATE TABLE IF NOT EXISTS eval_stats(
         id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER,
         total INTEGER, correct INTEGER, tp1_hit INTEGER, tp2_hit INTEGER,
@@ -486,6 +489,17 @@ def rsi(closes, period=14):
     return 100.0 - 100.0 / (1.0 + rs)
 
 
+def ema(vals, period):
+    """میانگین متحرک نمایی؛ آخرین مقدار را برمی‌گرداند."""
+    if not vals or len(vals) < period:
+        return None
+    k = 2.0 / (period + 1)
+    e = sum(vals[:period]) / period
+    for v in vals[period:]:
+        e = v * k + e * (1 - k)
+    return e
+
+
 def atr_calc(highs, lows, closes, period=14):
     if len(closes) < period + 1:
         return None
@@ -591,6 +605,26 @@ async def analyze_symbol(symbol):
         score -= 1
         reasons.append(f"افت ۲۴ساعته {ch24:.1f}٪")
 
+    # ── مومنتوم EMA9/EMA21 (تأیید روند کوتاه‌مدت)
+    ema_fast = ema(closes, 9)
+    ema_slow = ema(closes, 21)
+    if ema_fast and ema_slow:
+        if ema_fast > ema_slow:
+            score += 1
+            reasons.append("مومنتوم کوتاه‌مدت صعودی (EMA9 بالای EMA21)")
+        else:
+            score -= 1
+            reasons.append("مومنتوم کوتاه‌مدت نزولی (EMA9 زیر EMA21)")
+
+    # ── تأیید حجم: حجم ۲۴ساعته نسبت به میانگین ۷روزه بازار
+    vol24 = float(coin.get("total_volume") or 0)
+    mcap = float(coin.get("market_cap") or 0)
+    vol_ratio = (vol24 / mcap) if mcap else 0.0
+    if vol_ratio >= 0.25:
+        reasons.append(f"حجم ۲۴ساعته بالا ({vol_ratio * 100:.0f}٪ ارزش بازار) → نقدشوندگی خوب")
+    elif vol_ratio and vol_ratio < 0.02:
+        reasons.append("⚠️ حجم کم نسبت به ارزش بازار → ریسک نقدشوندگی")
+
     # ── هم‌جهتی با کانال‌های سیگنال تلگرام
     ch = channel_consensus((coin.get("symbol") or symbol).upper())
     if ch["n"] >= 1 and ch["bias"] == "BULL" and ch["bull"] > ch["bear"]:
@@ -615,17 +649,24 @@ async def analyze_symbol(symbol):
     if rf["lev_mult"] < 1.0 and signal in ("LONG", "SHORT"):
         reasons.append("🛡 فیلتر رژیم بازار → اهرم نصف شد")
 
-    risk = max(atr * 1.5 if atr else 0.0, price * 0.02)
-    if signal == "SHORT":
-        tp, sl = price - 2 * risk, price + risk
+    # ── ریسک بر پایه ATR: حد ضرر ۱.۵×ATR با سقف ۳٪ قیمت، تارگت ۱.۲×ریسک
+    if atr:
+        risk = min(atr * 1.5, price * 0.03)
     else:
-        tp, sl = price + 2 * risk, price - risk
+        risk = price * 0.02
+    risk = max(risk, price * 0.008)
+    tp1_d, tp2_d = risk * 1.2, risk * 2.0
+    if signal == "SHORT":
+        tp, tp2, sl = price - tp1_d, price - tp2_d, price + risk
+    else:
+        tp, tp2, sl = price + tp1_d, price + tp2_d, price - risk
 
     return {
         "symbol": (coin.get("symbol") or symbol).upper(),
         "name": coin.get("name", ""),
-        "price": price, "entry": price, "tp": tp, "sl": sl,
-        "roi": (2 * risk / price * 100.0) if price else 0.0,
+        "price": price, "entry": price, "tp": tp, "tp2": tp2, "sl": sl,
+        "atr": atr, "risk_pct": (risk / price * 100.0) if price else 0.0,
+        "roi": (tp1_d / price * 100.0) if price else 0.0,
         "rsi": r, "ch24": ch24, "ch7": ch7,
         "support": min(lows[-30:]) if lows else price * 0.95,
         "resistance": max(highs[-30:]) if highs else price * 1.05,
@@ -779,8 +820,7 @@ def trade_plan(a):
     sig = a["signal"]
     ch24 = a["ch24"]
     sup, res = a["support"], a["resistance"]
-    atr = max(a["tp"] - price, price * 0.01) / 2 if a["tp"] else price * 0.02
-    atr = abs(atr) or price * 0.02
+    atr = abs(a.get("atr") or 0) or price * 0.02
 
     # ── اسپات: فقط خرید، افق میان‌مدت، ورود پله‌ای روی اصلاح
     spot_score = 0
@@ -830,24 +870,25 @@ def trade_plan(a):
     atr_pct = atr / price * 100.0 if price else 2.0
     lev = 3 if atr_pct < 2 else (5 if atr_pct < 4 else 10)
     lev = max(1, int(round(lev * (a.get("lev_mult") or 1.0))))
+    rk = max(min(atr * 1.5, price * 0.03), price * 0.008)
     if sig == "LONG":
         fut_side = "LONG 🟢"
         fut_entry = price
-        fut_sl = price - 1.2 * atr
-        fut_tp1 = price + 1.8 * atr
-        fut_tp2 = price + 3.0 * atr
+        fut_sl = price - rk
+        fut_tp1 = price + rk * 1.2
+        fut_tp2 = price + rk * 2.0
     elif sig == "SHORT":
         fut_side = "SHORT 🔴"
         fut_entry = price
-        fut_sl = price + 1.2 * atr
-        fut_tp1 = price - 1.8 * atr
-        fut_tp2 = price - 3.0 * atr
+        fut_sl = price + rk
+        fut_tp1 = price - rk * 1.2
+        fut_tp2 = price - rk * 2.0
     else:
         fut_side = "بدون پوزیشن 🟡"
         fut_entry = price
-        fut_sl = price - 1.2 * atr
-        fut_tp1 = price + 1.8 * atr
-        fut_tp2 = price + 3.0 * atr
+        fut_sl = price - rk
+        fut_tp1 = price + rk * 1.2
+        fut_tp2 = price + rk * 2.0
 
     rr = abs(fut_tp1 - fut_entry) / abs(fut_entry - fut_sl) if fut_entry != fut_sl else 0
     liq = price * (1 - 1.0 / lev * 0.9) if sig != "SHORT" else price * (1 + 1.0 / lev * 0.9)
@@ -955,7 +996,8 @@ def last_predictions(limit=10):
 def close_prediction(pid, status, result, exit_price, max_up, max_down):
     conn = db()
     conn.execute("UPDATE predictions SET status=?, result=?, exit_price=?, "
-                 "closed_ts=?, max_up=?, max_down=? WHERE id=?",
+                 "closed_ts=?, max_up=MAX(COALESCE(max_up,0), ?), "
+                 "max_down=MIN(COALESCE(max_down,0), ?) WHERE id=?",
                  (status, result, exit_price, int(time.time()),
                   max_up, max_down, pid))
     conn.commit()
@@ -997,12 +1039,22 @@ async def eval_predictions():
     for c in markets or []:
         price_map[(c.get("symbol") or "").upper()] = float(c.get("current_price") or 0)
     closed_n = 0
+    conn = db()
     for pid, sym, sig, entry, tp1, tp2, sl, ts in rows:
         price = price_map.get(sym)
         if not price:
             continue
         up = (price - entry) / entry * 100.0 if entry else 0
+        if sig == "SHORT":
+            up = -up
         dn = up
+        # ثبت بیشترین سود و ضرر شناور در طول عمر پیشنهاد
+        try:
+            conn.execute("UPDATE predictions SET max_up=MAX(COALESCE(max_up,0), ?), "
+                         "max_down=MIN(COALESCE(max_down,0), ?) WHERE id=?",
+                         (up, up, pid))
+        except Exception:
+            pass
         if sig == "LONG":
             if price >= tp2:
                 close_prediction(pid, "CLOSED", "TP2", price, up, dn); closed_n += 1
@@ -1023,6 +1075,11 @@ async def eval_predictions():
             elif time.time() - ts > 7 * 86400:
                 res = "CORRECT" if price < entry else "WRONG"
                 close_prediction(pid, "CLOSED", res, price, up, dn); closed_n += 1
+    try:
+        conn.commit()
+    except Exception:
+        pass
+    conn.close()
     return closed_n
 
 
@@ -1242,8 +1299,10 @@ def channel_consensus(symbol):
     sym = symbol.upper()
     conn = db()
     c = conn.cursor()
+    cutoff = int(time.time()) - 48 * 3600
     c.execute("SELECT source, bias, ts, link, txt, entry, t1, t2, t3, invalid "
-              "FROM ch_signals WHERE symbol=? ORDER BY ts DESC LIMIT 12", (sym,))
+              "FROM ch_signals WHERE symbol=? AND ts>=? ORDER BY ts DESC LIMIT 12",
+              (sym, cutoff))
     rows = c.fetchall()
     conn.close()
     bull = sum(1 for r in rows if r[1] == "BULL")
@@ -2307,8 +2366,30 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ─────────────────── ارز پیشنهادی (بهترین ستاپ فعلی) ───────────────────
-PICK_POOL = 14          # چند نماد از بازار غربال می‌شود
+PICK_POOL = 24          # چند نماد از بازار غربال می‌شود
 PICK_MIN_SCORE = 2      # حداقل قدرت سیگنال
+PICK_ROTATE_H = 12      # هر نماد تا ۱۲ ساعت دوباره پیشنهاد نمی‌شود
+
+
+def pick_recent():
+    """نمادهایی که در ۱۲ ساعت گذشته پیشنهاد شده‌اند."""
+    conn = db()
+    c = conn.cursor()
+    c.execute("SELECT symbol FROM pick_log WHERE ts>=?",
+              (int(time.time()) - PICK_ROTATE_H * 3600,))
+    rows = {r[0] for r in c.fetchall()}
+    conn.close()
+    return rows
+
+
+def pick_log_add(symbol, signal, q):
+    conn = db()
+    conn.execute("INSERT INTO pick_log(symbol, ts, signal, q) VALUES(?,?,?,?)",
+                 (symbol, int(time.time()), signal, q))
+    conn.execute("DELETE FROM pick_log WHERE ts<?",
+                 (int(time.time()) - 7 * 86400,))
+    conn.commit()
+    conn.close()
 
 
 async def pick_best():
@@ -2320,7 +2401,6 @@ async def pick_best():
     for c in markets:
         try:
             vol = float(c.get("total_volume") or 0)
-            ch = float(c.get("price_change_percentage_24h") or 0)
         except Exception:
             continue
         if vol < 20_000_000 or is_stable(c):
@@ -2335,9 +2415,14 @@ async def pick_best():
         if not sym:
             continue
         ch = channel_consensus(sym)
-        scored.append((abs(ch["bull"] - ch["bear"]), c))
+        scored.append((abs(ch["bull"] - ch["bear"]) if ch["n"] else 0, c))
     scored.sort(key=lambda x: -x[0])
     cands = [c for _, c in scored][:PICK_POOL]
+
+    recent = pick_recent()
+    fresh = [c for c in cands if (c.get("symbol") or "").upper() not in recent]
+    if len(fresh) >= 6:
+        cands = fresh          # چرخش: نمادهای تازه‌تر اولویت دارند
 
     best, best_why = None, ""
     for c in cands:
@@ -2354,18 +2439,18 @@ async def pick_best():
         mtf = a.get("mtf") or {}
         if mtf.get("against", 0) > 0:
             continue
-        if a.get("regime_notes"):
-            pass
-        # امتیاز نهایی: قدرت سیگنال + هم‌جهتی تایم‌فریم + هم‌جهتی کانال‌ها + نقدشوندگی
+        # امتیاز نهایی: قدرت سیگنال + هم‌جهتی تایم‌فریم + هم‌جهتی کانال‌ها + هم‌جهتی ۲۴ساعته
         q = abs(a["score"]) * 2 + mtf.get("agree", 0) * 2
         ch = a.get("ch") or {}
-        if (a["signal"] == "LONG" and ch.get("bias") == "BULL") or \
-           (a["signal"] == "SHORT" and ch.get("bias") == "BEAR"):
+        if ch.get("n") and ((a["signal"] == "LONG" and ch.get("bias") == "BULL") or
+                            (a["signal"] == "SHORT" and ch.get("bias") == "BEAR")):
             q += 2
         if a["signal"] == "LONG" and a["ch24"] > 0:
             q += 1
         if a["signal"] == "SHORT" and a["ch24"] < 0:
             q += 1
+        if sym in recent:
+            q -= 3             # نماد تکراری فقط اگر خیلی بهتر باشد
         if q > (best["_q"] if best else 0):
             a["_q"] = q
             best = a
@@ -2374,6 +2459,12 @@ async def pick_best():
         await asyncio.sleep(0.4)
     if not best:
         return None
+    # ثبت خودکار پیشنهاد برای ارزیابی آینده + ثبت چرخش
+    try:
+        save_prediction(best)
+        pick_log_add(best["symbol"], best["signal"], best["_q"])
+    except Exception as e:
+        print("pick save error:", e)
     return best, best_why
 
 
