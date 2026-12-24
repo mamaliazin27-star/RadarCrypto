@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 
 import aiohttp
 from PIL import Image, ImageDraw, ImageFont
-from telegram import (InlineKeyboardButton, InlineKeyboardMarkup,
+from telegram import (InlineKeyboardButton, InlineKeyboardMarkup, InputFile,
                       ReplyKeyboardRemove, Update)
 from telegram.ext import (
     ApplicationBuilder,
@@ -295,7 +295,7 @@ async def api_get(url, params=None, base=API, raw=False):
             s = await get_session()
             async with s.get(base + url, params=params) as r:
                 if r.status == 429:
-                    await asyncio.sleep(3 * (attempt + 1))
+                    await asyncio.sleep(2 * (attempt + 1))
                     continue
                 r.raise_for_status()
                 data = await r.json()
@@ -304,7 +304,7 @@ async def api_get(url, params=None, base=API, raw=False):
                 return data
         except Exception as e:
             last_err = e
-            await asyncio.sleep(1.5 * (attempt + 1))
+            await asyncio.sleep(0.8 * (attempt + 1))
     print("API error:", url, last_err)
     if base == API:
         _cg_down["fails"] += 1
@@ -348,7 +348,7 @@ async def mexc_ohlc(symbol, days):
            f"{symbol.upper()}USDT&interval={iv}&limit={lim}")
     try:
         s = await get_session()
-        async with s.get(url, timeout=aiohttp.ClientTimeout(total=20)) as r:
+        async with s.get(url, timeout=aiohttp.ClientTimeout(total=8)) as r:
             if r.status != 200:
                 return []
             rows = await r.json()
@@ -368,7 +368,7 @@ async def get_ohlc(coin_id, days, ttl=90):
     data = await api_get(f"/coins/{coin_id}/ohlc",
                          {"vs_currency": "usd", "days": str(days)}) or []
     if not data:
-        await asyncio.sleep(2.0)
+        await asyncio.sleep(0.6)
         data = await api_get(f"/coins/{coin_id}/ohlc",
                              {"vs_currency": "usd", "days": str(days)}) or []
     if not data:
@@ -635,6 +635,7 @@ async def analyze_symbol(symbol):
         reasons.append(f"📡 کانال‌های سیگنال نزولی ({ch['bear']} در برابر {ch['bull']})")
 
     signal = "LONG" if score >= 2 else ("SHORT" if score <= -2 else "NEUTRAL")
+    downgraded = False
 
     # ── فیلتر رژیم بازار + هم‌گرایی چند تایم‌فریم
     regime = await market_regime()
@@ -644,8 +645,9 @@ async def analyze_symbol(symbol):
         # مخالفت تایم‌فریم بالاتر → سیگنال به خنثی تنزل می‌کند
         reasons.append("⚠️ تایم‌فریم بالاتر مخالف بود → سیگنال تنزل یافت")
         signal = "NEUTRAL"
+        downgraded = True
     elif signal in ("LONG", "SHORT") and mtf["agree"] == 2:
-        reasons.append("✅ تأیید هم‌زمان ۱ساعته و ۴ساعته")
+        reasons.append("✅ تأیید هم‌زمان تایم‌فریم کوتاه‌مدت و میان‌مدت")
     if rf["lev_mult"] < 1.0 and signal in ("LONG", "SHORT"):
         reasons.append("🛡 فیلتر رژیم بازار → اهرم نصف شد")
 
@@ -670,7 +672,8 @@ async def analyze_symbol(symbol):
         "rsi": r, "ch24": ch24, "ch7": ch7,
         "support": min(lows[-30:]) if lows else price * 0.95,
         "resistance": max(highs[-30:]) if highs else price * 1.05,
-        "signal": signal, "score": score, "reasons": reasons,
+        "signal": signal, "score": score, "score_raw": score,
+        "downgraded": downgraded, "reasons": reasons,
         "regime": regime,
         "lev_mult": rf["lev_mult"] if signal in ("LONG", "SHORT") else 1.0,
         "regime_notes": rf["notes"],
@@ -762,7 +765,7 @@ async def tf_trend(coin_id, days, label):
     try:
         ohlc = await get_ohlc(coin_id, days)
         if len(ohlc) < 20:
-            await asyncio.sleep(1.5)
+            await asyncio.sleep(0.5)
             ohlc = await get_ohlc(coin_id, days, ttl=0)
         closes = [float(x[4]) for x in ohlc]
         if len(closes) < 20:
@@ -784,7 +787,7 @@ async def tf_trend(coin_id, days, label):
 
 async def mtf_confluence(coin_id, signal):
     """هم‌گرایی ۱ساعته و ۴ساعته با سیگنال؛ اگر مخالف باشند سیگنال تضعیف می‌شود."""
-    tfs = [await tf_trend(coin_id, 1, "۱ساعته"), await tf_trend(coin_id, 7, "۴ساعته")]
+    tfs = [await tf_trend(coin_id, 1, "کوتاه‌مدت"), await tf_trend(coin_id, 7, "میان‌مدت")]
     agree, against = 0, 0
     for t in tfs:
         if signal == "LONG":
@@ -950,23 +953,28 @@ def _context_block(a):
 
 # ─────────────────── ثبت و ارزیابی پیشنهادها ───────────────────
 def save_prediction(a):
-    """هر سیگنال غیرخنثی را به‌عنوان یک پیشنهاد برای ارزیابی آینده ثبت می‌کند."""
+    """هر سیگنال غیرخنثی را ثبت می‌کند: یک ردیف فیوچرز و (در صورت خرید پله‌ای) یک ردیف اسپات."""
     if a["signal"] not in ("LONG", "SHORT"):
         return None
     p = trade_plan(a)
-    ft = p["fut"]
+    ft, sp = p["fut"], p["spot"]
+    rows = [("fut", ft["tp1"], ft["tp2"], ft["sl"])]
+    if sp.get("score", 0) >= 2:          # فقط وقتی پلن اسپات واقعاً «خرید پله‌ای» است
+        rows.append(("spot", sp["tp1"], sp["tp2"], sp["sl"]))
     conn = db()
     c = conn.cursor()
-    c.execute("SELECT id FROM predictions WHERE symbol=? AND signal=? "
-              "AND status='OPEN'", (a["symbol"], a["signal"]))
-    if c.fetchone():
-        conn.close()
-        return None
-    c.execute("INSERT INTO predictions(symbol, kind, signal, entry, tp1, tp2, sl, ts) "
-              "VALUES(?,?,?,?,?,?,?,?)",
-              (a["symbol"], "fut", a["signal"], a["price"],
-               ft["tp1"], ft["tp2"], ft["sl"], int(time.time())))
-    pid = c.lastrowid
+    pid = None
+    for kind, tp1, tp2, sl in rows:
+        c.execute("SELECT id FROM predictions WHERE symbol=? AND signal=? "
+                  "AND kind=? AND status='OPEN'", (a["symbol"], a["signal"], kind))
+        if c.fetchone():
+            continue
+        c.execute("INSERT INTO predictions(symbol, kind, signal, entry, tp1, tp2, sl, ts) "
+                  "VALUES(?,?,?,?,?,?,?,?)",
+                  (a["symbol"], kind, a["signal"], a["price"],
+                   tp1, tp2, sl, int(time.time())))
+        if pid is None:
+            pid = c.lastrowid
     conn.commit()
     conn.close()
     return pid
@@ -2137,11 +2145,12 @@ async def action(data, msg, uid, context, edit=True):
             return await send(
                 "❌ الان ستاپ باکیفیتی پیدا نشد. بازار خنثی است؛ بهتره دست نگه داری.",
                 parse_mode="HTML", reply_markup=back_btn())
-        a, why = res
-        await send(pick_text(a, why), parse_mode="HTML", reply_markup=back_btn())
+        a, why = res[0]
+        await send(pick_multi_text(res), parse_mode="HTML", reply_markup=back_btn())
         try:
-            await msg.reply_photo(photo=make_banner(a),
-                                  caption=f"🎯 ارز پیشنهادی: {a['symbol']}/USDT")
+            await msg.reply_photo(
+                photo=InputFile(make_banner(a), filename="banner.png"),
+                caption=f"🎯 ارز پیشنهادی: {a['symbol']}/USDT")
         except Exception as e:
             print("pick banner error:", e)
         return
@@ -2338,7 +2347,17 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = await update.message.reply_text(
         f"⏳ دارم <b>{sym}</b> رو تحلیل می‌کنم...", parse_mode="HTML")
 
-    a = await analyze_symbol(sym)
+    try:
+        a = await asyncio.wait_for(analyze_symbol(sym), timeout=45)
+    except asyncio.TimeoutError:
+        print("analyze timeout:", sym)
+        return await msg.edit_text(
+            f"⏳ دیتای بازار برای <b>{sym}</b> کند جواب داد و تحلیل نصفه موند.\n"
+            "چند لحظه بعد دوباره بفرستش؛ معمولاً بار دوم سریع جواب می‌ده.", parse_mode="HTML")
+    except Exception as e:
+        print("analyze error:", sym, repr(e))
+        return await msg.edit_text(
+            f"⚠️ تحلیل <b>{sym}</b> با خطا روبه‌رو شد. دوباره امتحان کن.", parse_mode="HTML")
     if not a:
         if sym in STABLES:
             return await msg.edit_text(
@@ -2357,7 +2376,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await msg.edit_text(analysis_text(a, cnt), parse_mode="HTML")
     try:
         await update.message.reply_photo(
-            photo=make_banner(a), caption=f"🎨 بنر ستاپ {a['symbol']}/USDT")
+            photo=InputFile(make_banner(a), filename="banner.png"),
+            caption=f"🎨 بنر ستاپ {a['symbol']}/USDT")
     except Exception as e:
         print("banner error:", e)
     await update.message.reply_text(
@@ -2368,11 +2388,11 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ─────────────────── ارز پیشنهادی (بهترین ستاپ فعلی) ───────────────────
 PICK_POOL = 24          # چند نماد از بازار غربال می‌شود
 PICK_MIN_SCORE = 2      # حداقل قدرت سیگنال
-PICK_ROTATE_H = 12      # هر نماد تا ۱۲ ساعت دوباره پیشنهاد نمی‌شود
+PICK_ROTATE_H = 6       # هر نماد تا ۶ ساعت دوباره پیشنهاد نمی‌شود
 
 
 def pick_recent():
-    """نمادهایی که در ۱۲ ساعت گذشته پیشنهاد شده‌اند."""
+    """نمادهایی که در بازه چرخش اخیر پیشنهاد شده‌اند."""
     conn = db()
     c = conn.cursor()
     c.execute("SELECT symbol FROM pick_log WHERE ts>=?",
@@ -2393,10 +2413,16 @@ def pick_log_add(symbol, signal, q):
 
 
 async def pick_best():
-    """از میان نمادهای نقدشونده بازار، بهترین ستاپ هم‌جهت با تایم‌فریم‌ها را برمی‌گرداند."""
+    """غربال پله‌ای بازار: بهترین ستاپ‌ها را برمی‌گرداند (لیست تا ۳ پیشنهاد).
+
+    آستانه‌ها پله‌ای شل می‌شوند تا در بازار خنثی هم ربات چند گزینه واقعی داشته باشد:
+      پله ۱: |score|>=2 و بدون مخالفت تایم‌فریم
+      پله ۲: |score|>=1 و بدون مخالفت تایم‌فریم
+      پله ۳: |score|>=1 با جریمه به‌ازای هر تایم‌فریم مخالف
+    """
     markets = await get_markets(force=True)
     if not markets:
-        return None
+        return []
     pool = []
     for c in markets:
         try:
@@ -2421,10 +2447,10 @@ async def pick_best():
 
     recent = pick_recent()
     fresh = [c for c in cands if (c.get("symbol") or "").upper() not in recent]
-    if len(fresh) >= 6:
+    if len(fresh) >= 3:
         cands = fresh          # چرخش: نمادهای تازه‌تر اولویت دارند
 
-    best, best_why = None, ""
+    analyzed = []
     for c in cands:
         sym = (c.get("symbol") or "").upper()
         try:
@@ -2432,16 +2458,16 @@ async def pick_best():
         except Exception as e:
             print("pick analyze error", sym, e)
             continue
-        if not a or a["signal"] == "NEUTRAL":
+        if not a:
             continue
-        if abs(a["score"]) < PICK_MIN_SCORE:
-            continue
+        analyzed.append(a)
+        await asyncio.sleep(0.25)
+
+    def _rank(a, tier):
+        """امتیاز نهایی: قدرت سیگنال + هم‌جهتی تایم‌فریم + کانال + جهت ۲۴ساعته."""
         mtf = a.get("mtf") or {}
-        if mtf.get("against", 0) > 0:
-            continue
-        # امتیاز نهایی: قدرت سیگنال + هم‌جهتی تایم‌فریم + هم‌جهتی کانال‌ها + هم‌جهتی ۲۴ساعته
-        q = abs(a["score"]) * 2 + mtf.get("agree", 0) * 2
         ch = a.get("ch") or {}
+        q = abs(a["score"]) * 2 + mtf.get("agree", 0) * 2
         if ch.get("n") and ((a["signal"] == "LONG" and ch.get("bias") == "BULL") or
                             (a["signal"] == "SHORT" and ch.get("bias") == "BEAR")):
             q += 2
@@ -2449,23 +2475,63 @@ async def pick_best():
             q += 1
         if a["signal"] == "SHORT" and a["ch24"] < 0:
             q += 1
-        if sym in recent:
-            q -= 3             # نماد تکراری فقط اگر خیلی بهتر باشد
-        if q > (best["_q"] if best else 0):
-            a["_q"] = q
-            best = a
-            best_why = (f"قدرت سیگنال {abs(a['score'])} | هم‌جهتی تایم‌فریم {mtf.get('agree', 0)} از ۲"
-                        + (" | تأیید کانال‌های سیگنال" if ch.get("n") else ""))
-        await asyncio.sleep(0.4)
-    if not best:
-        return None
+        q -= mtf.get("against", 0) * 1.5      # مخالفت تایم‌فریم = جریمه، نه رد کامل
+        q -= (tier - 1) * 1.0                 # پله‌های شل‌تر امتیاز کمتری دارند
+        if a["symbol"] in recent:
+            q -= 1.5                          # نماد تکراری فقط اگر بهتر باشد
+        return q
+
+    tiers = [
+        lambda a: abs(a["score"]) >= 2 and (a.get("mtf") or {}).get("against", 0) == 0,
+        lambda a: abs(a["score"]) >= 1 and (a.get("mtf") or {}).get("against", 0) == 0,
+        lambda a: abs(a["score"]) >= 1,
+    ]
+    chosen = []
+    for tier, cond in enumerate(tiers, start=1):
+        for a in analyzed:
+            if a["signal"] == "NEUTRAL" or a.get("downgraded"):
+                continue
+            if not cond(a):
+                continue
+            a["_q"] = _rank(a, tier)
+            a["_tier"] = tier
+            chosen.append(a)
+        if len(chosen) >= 3:
+            break
+    if not chosen:
+        return []
+    chosen.sort(key=lambda x: -x["_q"])
+    out = []
+    for a in chosen[:3]:
+        mtf = a.get("mtf") or {}
+        ch = a.get("ch") or {}
+        why = (f"قدرت سیگنال {abs(a['score'])} | هم‌جهتی تایم‌فریم {mtf.get('agree', 0)} از ۲"
+               + (" | تأیید کانال‌های سیگنال" if ch.get("n") else ""))
+        if mtf.get("against", 0):
+            why += f" | ⚠️ {mtf['against']} تایم‌فریم مخالف"
+        out.append((a, why))
     # ثبت خودکار پیشنهاد برای ارزیابی آینده + ثبت چرخش
     try:
-        save_prediction(best)
-        pick_log_add(best["symbol"], best["signal"], best["_q"])
+        save_prediction(out[0][0])
+        for a, _ in out:
+            pick_log_add(a["symbol"], a["signal"], a["_q"])
     except Exception as e:
         print("pick save error:", e)
-    return best, best_why
+    return out
+
+
+def _ch_levels(a):
+    """سطوح اعلامی کانال‌های سیگنال (اگر وجود داشته باشد) برای کارت پیشنهاد."""
+    ch = a.get("ch") or {}
+    lv = []
+    if ch.get("entry"):
+        lv.append(f"ورود ${fmt_price(ch['entry'])}")
+    tps = [ch.get(k) for k in ("t1", "t2", "t3") if ch.get(k)]
+    if tps:
+        lv.append("تارگت " + " → ".join(f"${fmt_price(v)}" for v in tps))
+    if ch.get("invalid"):
+        lv.append(f"ابطال زیر ${fmt_price(ch['invalid'])}")
+    return ("│ 📡 سطوح کانال‌ها: " + " | ".join(lv) + "\n") if lv else ""
 
 
 def pick_text(a, why):
@@ -2479,11 +2545,38 @@ def pick_text(a, why):
         f"│ ۲۴ساعته: <b>{a['ch24']:+.2f}%</b> | ۷روزه: <b>{a['ch7']:+.2f}%</b>\n"
         f"│ RSI: <b>{a['rsi']:.1f}</b>\n"
         f"│ دلیل انتخاب: {html.escape(why)}\n"
-        "╰──────────────────────╯\n\n"
+        + _ch_levels(a)
+        + "╰──────────────────────╯\n\n"
         + analysis_text(a, count_analysis(a["symbol"]))
         + "\n\n⚠️ این پیشنهاد تحلیل خودکار ربات است، نه توصیه سرمایه‌گذاری. "
           "حجم پوزیشن و حدضرر را رعایت کن."
     )
+
+
+def pick_alt_text(a, why, idx):
+    """کارت خلاصه برای پیشنهادهای دوم و سوم."""
+    head = "🟢 LONG" if a["signal"] == "LONG" else "🔴 SHORT"
+    return (
+        f"├ <b>{idx}.</b> <b>{a['symbol']}/USDT</b> — {head}\n"
+        f"│ قیمت <b>${fmt_price(a['price'])}</b> | ورود <b>${fmt_price(a['entry'])}</b>\n"
+        f"│ تارگت <b>${fmt_price(a['tp'])}</b> → <b>${fmt_price(a['tp2'])}</b> | "
+        f"حدضرر <b>${fmt_price(a['sl'])}</b>\n"
+        f"│ RSI <b>{a['rsi']:.1f}</b> | ۲۴ساعته <b>{a['ch24']:+.2f}%</b>\n"
+        f"│ {html.escape(why)}"
+    )
+
+
+def pick_multi_text(res):
+    """متن کامل: پیشنهاد اول با تحلیل کامل + دو گزینه جایگزین."""
+    a, why = res[0]
+    body = pick_text(a, why)
+    if len(res) > 1:
+        alts = "\n\n╭── 🔁 <b>گزینه‌های جایگزین</b> ──╮\n"
+        alts += "\n".join(pick_alt_text(x, w, i)
+                           for i, (x, w) in enumerate(res[1:], start=2))
+        alts += "\n╰──────────────────────╯"
+        body += alts
+    return body
 
 
 async def top_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2493,16 +2586,21 @@ async def top_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def pick_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = await update.message.reply_text("🎯 دارم بازار رو غربال می‌کنم...")
-    res = await pick_best()
+    try:
+        res = await asyncio.wait_for(pick_best(), timeout=180)
+    except asyncio.TimeoutError:
+        return await msg.edit_text(
+            "⏳ غربال بازار طول کشید؛ دوباره /pick بزن.", parse_mode="HTML")
     if not res:
         return await msg.edit_text(
             "❌ الان ستاپ باکیفیتی پیدا نشد. بازار خنثی است؛ بهتره دست نگه داری.",
             parse_mode="HTML")
-    a, why = res
-    await msg.edit_text(pick_text(a, why), parse_mode="HTML")
+    a, why = res[0]
+    await msg.edit_text(pick_multi_text(res), parse_mode="HTML")
     try:
-        await update.message.reply_photo(photo=make_banner(a),
-                                         caption=f"🎯 ارز پیشنهادی: {a['symbol']}/USDT")
+        await update.message.reply_photo(
+            photo=InputFile(make_banner(a), filename="banner.png"),
+            caption=f"🎯 ارز پیشنهادی: {a['symbol']}/USDT")
     except Exception as e:
         print("pick banner error:", e)
 
